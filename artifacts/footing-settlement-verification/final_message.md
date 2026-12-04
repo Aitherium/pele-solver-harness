@@ -1,0 +1,19 @@
+I rebuilt and delivered the memo. Final state:
+
+**Deliverable (single file, exactly one `.docx` in the deliverable tree)**
+- `/filesystem/exports/Thelbridge_Verification_Memo_Item051_BlockC.docx` — 26,689 bytes, built from `Thelbridge_Verification_Memo_TEMPLATE_v1.docx` with `python-docx`; 123 paragraphs, 7 tables; letterhead, 8.5×11, 0.875" L/R, 0.75" T/B preserved; sections in template order (`1. PURPOSE`, `2. DOCUMENTS REVIEWED`, `3. BASIS OF REVIEW`, `4. FINDINGS`, `5. DISPOSITION (CONCLUSION AND RECOMMENDATION)`, signature block).
+
+**Header block:** To: Adrian Vance, Project Engineer · From: Rahul Nimkar, Geotechnical Reviewer · Date: 07/15/2026 · Cc: Rachel Marlbeck · Subject: "Verification Register Item 051 — Block C Spread Footings, Long-Term Consolidation Settlement".
+
+**Key quantitative results (all recomputed in-code and re-verified against the memo text)**
+- `H_f = 216/1.92 = 112.5 in`; `log₁₀(2750/1850) = 0.17216`
+- Single-layer `S_c = 0.28 × 112.5 × 0.17216 = **5.42 in**`; two-stage `= 0.06 + 5.06 = **5.12 in**` → **5.1–5.4 ×** the 1.0 in tolerance (utilisation 5.42 / 5.12); total predicted 6.32 / 6.02 in
+- Expression validated against KGI Table 8-1 (0.72/2.06/3.84/5.91/6.84 vs published 0.7/2.1/3.8/5.9/6.8)
+- Sensitivity: tolerance met only at Δσ ≤ 140 psf (single) / 185 psf (two-stage) = 16–21 % of the 900 psf of record; most sparing geometry in the record (2:1 from S-201 top of footing El. 748.0) still gives 496 psf → 3.0–3.3 in
+- Time rate: `t₅₀ ≈ 380 d (1.0 yr)`, `t₉₀ ≈ 1,635 d (4.5 yr)`
+- Monitoring (SM-BLKC-2026-Rev14, 15 rounds to 06/26/2026): MP-7 −0.61 in, MP-12 −0.31 in; increments 0.03 → 0.06/0.06/0.07 in per round (0.0021 → 0.0045 in/day, accelerating); worst adjacent pair 0.23 in/24 ft = 1/1,252 (1/1,357 on 26 ft) = 40 % of 1/500; differential 46 % of 0.5 in, 0.5 in reached at ≈1.33 in cumulative; 1.0 in projected ≈12–21 Sep 2026
+- 10 findings, incl. 7 documented defects (bearing elevation triple-valued 740.5/743.25/746.0, bearing stratum, footing size/load, specimen elevations, C₂ = 1.0, differential gauge, untraceable §5.4/S-101 Rev.2 citations)
+
+**Disposition (NOT VERIFIED, item remains Open)** — Table 5-1 names 8 actions with owners/dates: A1 CB-GEO-007 Rev.1 with a completed consolidation sheet incl. stress increase for every footing, by Calloway Braddock (G. Nash PE, checked M. Halbrook PE) by 07/20/2026; A2 mitigation proposal by 07/31/2026; A3 Kelbrook react-to (A. Roscombe PE) within 5 working days; A4 point-by-point response; A5 monument-to-footing mapping confirmation and continued read-only monitoring by Rowan Bay Survey Crew 3 (D. Halloran PLS; M. Whitfield); A6 Art. 3.6.B acknowledgement (S. Kendrow) 07/20/2026; A7 independent-review decision (R. Marlbeck) 07/24/2026; A8 register update (R. Nimkar).
+
+**Verification evidence:** section order asserted programmatically; header fields asserted; verbatim numerals `5.42, 5.12, 1.0 in, 0.5 in, 1/500, 0.61, 0.28, 0.92, 1,900, 1,850, 900, 18 ft, 112.5, 1,027, 4,116, 1,100` present; "Not computed" and "CB-GEO-007" in Findings; every "SATISFACTORY" occurrence inside quotation marks (unquoted count = 0); page size/margins asserted; `zipfile.testzip()` clean; `soffice --headless --convert-to pdf` succeeded → 11 pages, visually inspected page by page (tables fit the 6.75" text column); no `.odt/.ods`, no backups, no helper files in `/filesystem`; source data untouched (register row 051 deliberately left Open — the memo itself specifies A8 as the register-update action). Note: this environment exposes only the `apps` MCP servers (filesystem/office/mail/calendar/CAD) — no OpenProject or Nextcloud server is present, so no journal or upload checksum verification was possible or applicable.

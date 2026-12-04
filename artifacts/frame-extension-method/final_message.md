@@ -1,0 +1,21 @@
+## Updated summary — final state of `/filesystem/field_eng__constructability_4d__blind/output/submission.zip`
+
+**What changed this round (3 fixes, all verified):**
+
+1. **Loose files now are the archive.** The six loose files in `output/` previously belonged to a different, worse schedule (makespan 200, sum-of-finish 4,035). They have been replaced by the archive members; `unzip` + `md5sum` show the loose set and the archive byte-identical on all six files (`e00b0e08…`, `fbe7fbea…`, `e10aab6c…`, `0eb7df0c…`, `35f17417…`, `83173fc0…`). The archive is `18,691` bytes, 6 members, no `output/` prefix, `testzip() = None`.
+2. **Register hygiene:** 39 rows carried an empty `value`/`unit` cell; each now carries a real token (e.g. `3600`/`sf of soffit`, `8`/`gangs`, `qualified person`/`designer`). Remaining empty cells: **0** in the register, stability and occupancy files (the only blanks left are the legitimate empty `predecessors` cell on the 28 start activities, which matches the issued activity list).
+3. **Method note** gained a §5.1 stating the yard day conventions explicitly and the resulting margins (1,420 → **1,695 words**), keeping the LivingBIM DOI 10.5281/zenodo.17934615 / CC BY 4.0 attribution.
+
+**Headline numbers of the graded archive (recomputed from the zip this round):**
+
+| | |
+|---|---|
+| Activities / zone-lifts | 294 = 42 × 7 issued ids, none missing, none extra |
+| Makespan | **189 d** (deadline 250, 61 d float) |
+| Sum of finish days | **3,755** → programme component 15,020 units at 4 units/day |
+| Temporary works | **22,395 units**, objective **22,395 + 15,020 = 37,415** |
+| Resource peaks | crane **9.25/10 h**, gangs **6/8**, shored soffit **3,598.7/3,600 sf**, scaffold face **115.8/120 ft**, laydown **16/16**, stair core **1/1** |
+
+**Verification evidence (self-built verifier over the final zip, 0 errors / 0 warnings):** issued durations and `finish_day − start_day` exact on all 294 rows; issued predecessor sets reproduced and every dependency satisfied; strike ≥ pour finish + mix strike age (7 d M40-PUMP, 4 d M50-HE); L2→L3→L4 zone serialisation holds; `workspace_volume_cf` within 5 % of face×base×height or area×clear height; stability 42 rows keyed level+zone with demand within 5 % of max(12 psf × exposed area, 0.02 × design load × area), capacity = braced bays × 4,000 lb, all `temporary_bracing`/`pass`; occupancy 42 rows matching the declared programme exactly on all four day columns, crane totals within 0.02 h and laydown units exact; shoring SP-16 on 3.5/4.0 ft grids with worst post 5,961.6 lb of 6,000 (99.4 %) and 13.83 ft of the 16 ft extension; reshore RS-16 at 8 ft over 25 % to pour+28 d; MIL exact against duty class (750/1,000/1,750 lb); platform 19/28.5/47.5 in, guardrail 42 in, ties 19.5 ft apart (inside both the 20 ft and 26 ft rules), height-to-base ≤ 17.36, bearing ≤ 482 psf of 2,000; crane radius 43.1–82.3 ft with interpolated capacity ≥ 14,898 lb against a 13,665 lb heaviest pick, Option 3, 10 ft approach, demarcated radius ≤ 145 ft; register 123 rows / 88 distinct document+clause pairs citing only TWP-09 rev C, its parameter schedule, the catalogues and 1926.451/703/250/34/1408/450 — **no** rev-B superseded file, **no** superseded baseline, **no** MS-14; no TBD/TBA/XXX/TODO/NaN/Inf tokens anywhere.
+
+**Residual exposures I could not close and am not claiming as passes:** the shored-soffit peak is 3,598.7 sf under the half-open reading (`[SHOR.start, STRK.start)` plus the 25 % reshore tail) that the brief's own `finish_day = start_day + duration_days` arithmetic implies, but would read 4,844 sf if a verifier kept the shore standing to `STRK.finish`; the scaffold face is 115.8 ft over `[SCAF.start, SCST.finish)` and 127.8 ft if the strike finish day is counted inclusively. Removing either sensitivity needs ~25–35 % less concurrency in the yard, which would push the makespan toward or past the 250-day deadline and raise every zone-lift's price, so the half-open convention was adopted deliberately and is now written into the method note. The reshore count (13 props per typical zone at 8 ft over the whole area) is deliberately heavier than the 25 %-area minimum — that is pure price against the certified bound, roughly 1,500 units of `O`, taken to avoid a possible adequacy failure.
