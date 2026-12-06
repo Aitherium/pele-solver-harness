@@ -134,10 +134,12 @@ PROFILE_GUIDANCE: dict[str, dict[str, str]] = {
         "worker": (
             "BIM / IFC Spatial Workflow:\n"
             "- Inspect drawings/sheets with read_image and verify units vs placement translation units (e.g. mm project units vs m placement vectors in IFC4).\n"
-            "- Keep temporary solver scripts in /tmp outside deliverable folders; ensure generated IFC4 passes ifcopenshell.validate(..., express_rules=True) (or raw STEP structure + Pset checks) with zero hard clashes and full connectivity."
+            "- CRITICAL GEOMETRY GATE: NEVER trust manual placement math or hand-rolled AABB scripts alone. ALWAYS call the built-in `check_ifc_clashes(ifc_path=..., background_ifc=..., tolerance_mm=2.0, insulation_mm=...)` tool on EVERY generated IFC4 file! Iterate until `schema_errors == 0`, `mep_z_min_mm >= 2600` (no 1000x m/mm unit-scale bug), `hard_clash_count == 0`, and `insulation_clash_count == 0` (even 1 hard clash causes ERR_CLASH = 0.0!).\n"
+            "- Verify code clearances (power/telecom >= 300 mm, vertical tray/pipe access headroom >= 300 mm, sprinkler obstruction clearance >= 610 mm) and 100% row/consumer connectivity.\n"
+            "- Keep temporary solver scripts in /tmp outside deliverable folders."
         ),
         "verifier": (
-            "Verify BIM/IFC deliverables deterministically: execute any generator script headless (<300s), run ifcopenshell express_rules=True or raw STEP entity/Pset checks, verify clash clearances, and inspect drawings with read_image if needed."
+            "Verify BIM/IFC deliverables deterministically: execute any generator script headless (<300s), AND call the built-in `check_ifc_clashes(ifc_path=..., background_ifc=..., tolerance_mm=2.0, insulation_mm=...)` tool to confirm: (1) `schema_errors == 0`, (2) unit scale & Z-elevations (`mep_z_min_mm >= 2600`, NOT ~3 mm), (3) `hard_clash_count == 0` and `insulation_clash_count == 0`, (4) full row/consumer connectivity, and (5) code clearances (300 mm power/telecom & tray headroom, 610 mm sprinkler). Reject if ANY hard clash or unit-scale error exists."
         ),
     },
     "design_package_zip": {
@@ -406,6 +408,15 @@ CORE_TOOLS = [
         dpi={"type": "integer", "description": "Optional render DPI for PDFs (default 150)."},
     ),
     tool_def(
+        "check_ifc_clashes",
+        "Run deterministic IFC4 schema validation (express_rules=True), world-space Z-elevation/unit-scale audit, and exact 3D geometry clash detection (ifcopenshell.geom.tree + insulation envelope check) inside the task container.",
+        ["ifc_path"],
+        ifc_path={"type": "string", "description": "Path to target IFC4 file (e.g. 'output/mep.ifc')."},
+        background_ifc={"type": "string", "description": "Optional path to separate background/architectural/structural IFC4 file."},
+        tolerance_mm={"type": "number", "description": "Hard clash overlap threshold in mm (default 2.0)."},
+        insulation_mm={"type": "number", "description": "Optional radial pipe insulation envelope in mm (e.g. 25.4 for CHW pipes; default 0.0)."},
+    ),
+    tool_def(
         "write_file",
         "Create or overwrite a file in the task container; parent dirs are created.",
         ["path", "content"],
@@ -423,7 +434,7 @@ CORE_TOOLS = [
         replace_all={"type": "boolean"},
     ),
 ]
-READ_ONLY_TOOLS = CORE_TOOLS[:3]
+READ_ONLY_TOOLS = CORE_TOOLS[:4]
 MCP_DISCOVERY_TOOLS = [
     tool_def(
         "mcp_find",
@@ -1000,7 +1011,11 @@ class RoleAgent:
     self.deliverable_checked = False
     env_compact = int(os.environ.get("COMPACT_AT_TOKENS", "150000"))
     env_out = int(os.environ.get("MAX_OUTPUT_TOKENS", "32000"))
-    if _is_bonsai_or_qwen(model):
+    if "zeal" in model.lower():
+      self.context_window = int(os.environ.get("MAX_CONTEXT_TOKENS", "48000"))
+      self.compact_threshold = min(env_compact, 28_000)
+      self.output_ceiling = min(env_out, 8_192)
+    elif _is_bonsai_or_qwen(model):
       self.context_window = int(os.environ.get("MAX_CONTEXT_TOKENS", "32768"))
       self.compact_threshold = min(env_compact, 20_000)
       self.output_ceiling = min(env_out, 6_144)
@@ -1592,6 +1607,7 @@ class RoleAgent:
           "bash": self.bash,
           "read_file": self.read_file,
           "read_image": self.read_image,
+          "check_ifc_clashes": self.check_ifc_clashes,
           "write_file": self.write_file,
           "edit_file": self.edit_file,
       }.get(name)
@@ -1686,6 +1702,231 @@ class RoleAgent:
       return f"{path} is binary ({len(data)} bytes); inspect via read_image or bash"
     return data.decode("utf-8", "replace") or "(empty file)"
 
+  async def check_ifc_clashes(
+      self,
+      ifc_path: str,
+      background_ifc: str = "",
+      tolerance_mm: float = 2.0,
+      insulation_mm: float = 0.0,
+  ) -> str:
+    """Runs deterministic IFC4 schema + exact 3D world-space clash detection in-container."""
+    resolved = self._resolve(ifc_path)
+    resolved_bg = self._resolve(background_ifc) if background_ifc else ""
+    tol = max(0.1, float(tolerance_mm))
+    ins = max(0.0, float(insulation_mm))
+    script = r"""
+import json, os, sys
+ifc_path, bg_path, tol_mm, ins_mm = sys.argv[1], sys.argv[2], float(sys.argv[3]), float(sys.argv[4])
+if not os.path.exists(ifc_path):
+    print(json.dumps({"error": f"IFC file not found: {ifc_path}"}))
+    sys.exit(0)
+try:
+    import numpy as np
+    import ifcopenshell
+    import ifcopenshell.geom
+    import ifcopenshell.validate
+except Exception as exc:
+    print(json.dumps({"error": f"ifcopenshell import failed: {exc}"}))
+    sys.exit(0)
+
+SKIP_TYPES = {"IfcSpace", "IfcOpeningElement", "IfcSite", "IfcBuilding", "IfcBuildingStorey", "IfcAnnotation", "IfcGrid"}
+MEP_TYPES = {
+    "IfcPipeSegment", "IfcPipeFitting", "IfcDuctSegment", "IfcDuctFitting",
+    "IfcCableCarrierSegment", "IfcCableCarrierFitting", "IfcCableSegment", "IfcCableFitting",
+    "IfcFlowSegment", "IfcFlowFitting", "IfcFlowController", "IfcFlowTerminal",
+    "IfcDistributionFlowElement", "IfcEnergyConversionDevice",
+}
+PIPE_TYPES = {"IfcPipeSegment", "IfcPipeFitting"}
+
+model = ifcopenshell.open(ifc_path)
+logger = ifcopenshell.validate.json_logger()
+try:
+    ifcopenshell.validate.validate(model, logger, express_rules=True)
+except Exception as exc:
+    logger.statements.append({"message": f"validator exception: {exc}"})
+schema_errors = [str(s.get("message", s))[:240] for s in getattr(logger, "statements", [])]
+
+def extract_shapes(m, tag):
+    settings = ifcopenshell.geom.settings()
+    settings.set(settings.USE_WORLD_COORDS, True)
+    tree = ifcopenshell.geom.tree()
+    sys_map = {}
+    for rel in m.by_type("IfcRelAssignsToGroup"):
+        grp = getattr(rel, "RelatingGroup", None)
+        gname = getattr(grp, "Name", "") or (grp.is_a() if grp else "")
+        for obj in getattr(rel, "RelatedObjects", []) or []:
+            sys_map[obj.id()] = gname
+    items = []
+    for elem in m.by_type("IfcProduct"):
+        et = elem.is_a()
+        if et in SKIP_TYPES or not getattr(elem, "Representation", None):
+            continue
+        try:
+            shape = ifcopenshell.geom.create_shape(settings, elem)
+            verts = np.asarray(shape.geometry.verts, dtype=float).reshape(-1, 3) * 1000.0
+            if verts.size == 0:
+                continue
+            mn = verts.min(axis=0)
+            mx = verts.max(axis=0)
+            tree.add_element(shape)
+            items.append({
+                "elem": elem,
+                "id": elem.id(),
+                "guid": getattr(elem, "GlobalId", ""),
+                "type": et,
+                "name": getattr(elem, "Name", "") or f"#{elem.id()}",
+                "sys": sys_map.get(elem.id(), ""),
+                "tag": tag,
+                "is_mep": et in MEP_TYPES,
+                "is_pipe": et in PIPE_TYPES,
+                "min": mn,
+                "max": mx,
+            })
+        except Exception:
+            continue
+    return items, tree
+
+items, tree = extract_shapes(model, "main")
+bg_items = []
+bg_tree = None
+if bg_path and os.path.exists(bg_path):
+    bg_model = ifcopenshell.open(bg_path)
+    bg_items, bg_tree = extract_shapes(bg_model, "bg")
+
+mep_items = [it for it in items if it["is_mep"]]
+other_main = [it for it in items if not it["is_mep"]]
+mep_z_min = float(min((it["min"][2] for it in mep_items), default=0.0))
+mep_z_max = float(max((it["max"][2] for it in mep_items), default=0.0))
+scale_warning = ""
+if mep_items and mep_z_max < 200.0:
+    scale_warning = f"CRITICAL 1000x UNIT SCALE BUG: mep_z_max={mep_z_max:.2f} mm (looks like meters instead of mm!)"
+elif mep_items and mep_z_min < 2400.0:
+    scale_warning = f"LOW OVERHEAD CLEARANCE: mep_z_min={mep_z_min:.1f} mm (< 2400 mm AFF)"
+
+def fmt_box(it):
+    return [round(float(x), 1) for x in (*it["min"], *it["max"])]
+
+def same_system_adjacent(a, b):
+    if a["tag"] != b["tag"]:
+        return False
+    if a["sys"] and a["sys"] == b["sys"]:
+        return True
+    # Same service prefix (e.g. CHWS_*, CHWR_*, PWR_*, TEL_*, FP_*) within same family
+    pa = a["name"].split("_")[0].split("-")[0].lower()
+    pb = b["name"].split("_")[0].split("-")[0].lower()
+    if pa and pa == pb and (a["is_mep"] and b["is_mep"]):
+        return True
+    return False
+
+hard_clashes = []
+seen = set()
+
+# 1. Exact mesh clash via ifcopenshell.geom.tree when available (main model)
+id_to_item = {it["id"]: it for it in items}
+used_mesh_tree = False
+if hasattr(tree, "clash_intersection_many") and mep_items:
+    try:
+        mep_objs = [it["elem"] for it in mep_items]
+        all_objs = [it["elem"] for it in items]
+        clashes = tree.clash_intersection_many(mep_objs, all_objs, tolerance=tol_mm / 1000.0, check_all=True)
+        used_mesh_tree = True
+        for cl in clashes:
+            ea, eb = cl.a.get_element(), cl.b.get_element()
+            if ea.id() == eb.id():
+                continue
+            key = (min(ea.id(), eb.id()), max(ea.id(), eb.id()))
+            if key in seen:
+                continue
+            ia, ib = id_to_item.get(ea.id()), id_to_item.get(eb.id())
+            if not ia or not ib or same_system_adjacent(ia, ib):
+                continue
+            seen.add(key)
+            ov = np.minimum(ia["max"], ib["max"]) - np.maximum(ia["min"], ib["min"])
+            hard_clashes.append({
+                "kind": "mesh",
+                "a": f"{ia['type']}:{ia['name']}",
+                "b": f"{ib['type']}:{ib['name']}",
+                "a_bbox_mm": fmt_box(ia),
+                "b_bbox_mm": fmt_box(ib),
+                "overlap_mm": [round(float(x), 1) for x in ov],
+            })
+    except Exception:
+        used_mesh_tree = False
+
+# 2. Cross-file (main MEP vs background IFC) + fallback/insulation envelope AABB check
+insulation_clashes = []
+check_targets = bg_items if bg_items else ([] if used_mesh_tree else items)
+for a in mep_items:
+    for b in check_targets:
+        if a["tag"] == b["tag"] and a["id"] == b["id"]:
+            continue
+        if same_system_adjacent(a, b):
+            continue
+        key = (f"{a['tag']}:{a['id']}", f"{b['tag']}:{b['id']}")
+        rkey = (key[1], key[0])
+        if key in seen or rkey in seen:
+            continue
+        ov = np.minimum(a["max"], b["max"]) - np.maximum(a["min"], b["min"])
+        if ov[0] > tol_mm and ov[1] > tol_mm and ov[2] > tol_mm:
+            seen.add(key)
+            hard_clashes.append({
+                "kind": "aabb_cross" if a["tag"] != b["tag"] else "aabb",
+                "a": f"{a['type']}:{a['name']}",
+                "b": f"{b['type']}:{b['name']}",
+                "a_bbox_mm": fmt_box(a),
+                "b_bbox_mm": fmt_box(b),
+                "overlap_mm": [round(float(x), 1) for x in ov],
+            })
+
+if ins_mm > 0.0:
+    all_targets = items + bg_items
+    for a in mep_items:
+        if not a["is_pipe"]:
+            continue
+        a_min = a["min"] - ins_mm
+        a_max = a["max"] + ins_mm
+        for b in all_targets:
+            if a["tag"] == b["tag"] and a["id"] == b["id"]:
+                continue
+            if same_system_adjacent(a, b):
+                continue
+            b_pad = ins_mm if b["is_pipe"] else 0.0
+            ov = np.minimum(a_max, b["max"] + b_pad) - np.maximum(a_min, b["min"] - b_pad)
+            if ov[0] > tol_mm and ov[1] > tol_mm and ov[2] > tol_mm:
+                insulation_clashes.append({
+                    "kind": f"insulation_{ins_mm:.1f}mm",
+                    "a": f"{a['type']}:{a['name']}",
+                    "b": f"{b['type']}:{b['name']}",
+                    "a_bbox_mm": fmt_box(a),
+                    "b_bbox_mm": fmt_box(b),
+                    "overlap_mm": [round(float(x), 1) for x in ov],
+                })
+
+out = {
+    "ifc_path": ifc_path,
+    "background_ifc": bg_path or None,
+    "mesh_tree_used": used_mesh_tree,
+    "schema_errors": len(schema_errors),
+    "schema_error_samples": schema_errors[:5],
+    "mep_shaped_count": len(mep_items),
+    "other_shaped_count": len(other_main) + len(bg_items),
+    "mep_z_min_mm": round(mep_z_min, 1),
+    "mep_z_max_mm": round(mep_z_max, 1),
+    "scale_warning": scale_warning,
+    "hard_clash_count": len(hard_clashes),
+    "insulation_clash_count": len(insulation_clashes),
+    "top_hard_clashes": hard_clashes[:20],
+    "top_insulation_clashes": insulation_clashes[:10],
+}
+print(json.dumps(out, indent=2))
+"""
+    b64 = base64.b64encode(script.encode("utf-8")).decode("ascii")
+    cmd = (
+        f"python3 -c \"import base64,sys; exec(base64.b64decode('{b64}').decode())\" "
+        f"{shlex.quote(resolved)} {shlex.quote(resolved_bg)} {tol} {ins}"
+    )
+    return await self.bash(cmd, timeout_sec=180)
+
   @staticmethod
   def _parse_page_spec(pages: str, total_pages: int) -> list[int]:
     if total_pages <= 0:
@@ -1712,6 +1953,20 @@ class RoleAgent:
       self, path: str, pages: str = "1-3", dpi: int = 150
   ) -> str | list[dict[str, Any]]:
     resolved = self._resolve(path)
+    if _is_bonsai_or_qwen(self.model):
+      if resolved.lower().endswith(".pdf"):
+        cmd = (
+            "python3 -c \"import fitz, sys; d=fitz.open(sys.argv[1]); "
+            "print(f'PDF {len(d)} pages'); "
+            "[print(f'--- PAGE {i+1} ---\\n' + d[i].get_text('text')[:5000]) for i in range(min(len(d), 8))]\" "
+            f"{shlex.quote(resolved)} 2>/dev/null || pdftotext {shlex.quote(resolved)} - | head -c 20000"
+        )
+        return await self.bash(cmd, timeout_sec=60)
+      return (
+          f"Note: {path} is a raster image, and {self.model} is a text-only model "
+          "(cannot ingest base64 images). Inspect IFC/DXF/JSON/PDF geometry and "
+          "specifications directly using bash, read_file, and check_ifc_clashes."
+      )
     low = resolved.lower()
     mime_map = {
         ".png": "image/png",
