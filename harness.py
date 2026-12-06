@@ -1963,7 +1963,8 @@ print(json.dumps(out, indent=2))
       self, path: str, pages: str = "1-3", dpi: int = 150
   ) -> str | list[dict[str, Any]]:
     resolved = self._resolve(path)
-    if _is_bonsai_or_qwen(self.model):
+    disable_vision = os.environ.get("PELE_DISABLE_VISION", "").strip().lower() in ("1", "true", "yes")
+    if disable_vision or (_is_bonsai_or_qwen(self.model) and "zeal" not in self.model.lower()):
       if resolved.lower().endswith(".pdf"):
         cmd = (
             "python3 -c \"import fitz, sys; d=fitz.open(sys.argv[1]); "
