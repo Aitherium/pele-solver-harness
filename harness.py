@@ -1187,9 +1187,24 @@ class RoleAgent:
             "every verified artifact from /tmp or memory into output/ and verify non-zero file sizes on disk NOW!]",
         )
       if left is not None:
-        _append_content_note(
-            self.messages[-1], f"\n[{int(left // 60)} minutes left]"
-        )
+        step_left = left - until
+        if step_left <= 300:
+          _append_content_note(
+              self.messages[-1],
+              f"\n[CRITICAL — ONLY {int(max(step_left, 0))}s LEFT BEFORE WALL-CLOCK CUTOFF: "
+              "Immediately copy/serialize EVERY final deliverable file into output/ (and FINAL_MESSAGE.md if required) "
+              "and verify non-zero file sizes on disk NOW — do not start new explorations!]",
+          )
+        elif step_left <= 600:
+          _append_content_note(
+              self.messages[-1],
+              f"\n[URGENT — {int(step_left // 60)} MINUTES LEFT IN THIS STEP: "
+              "Stop exploring and package/write all required deliverables into output/ NOW.]",
+          )
+        else:
+          _append_content_note(
+              self.messages[-1], f"\n[{int(left // 60)} minutes left]"
+          )
       if self.prompt_tokens > self.compact_at():
         await self.compact()
 
