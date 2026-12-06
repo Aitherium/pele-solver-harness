@@ -1054,7 +1054,7 @@ class RoleAgent:
         else min(FINISH_MARGIN_SEC, max(left, 0.0) / 4.0)
     )
     nudges, head, turns = 0, "", 0
-    max_turns = max(10, int(os.environ.get("PELE_MAX_TURNS", "60")))
+    max_turns = max(10, int(os.environ.get("PELE_MAX_TURNS", "90")))
     while True:
       turns += 1
       if turns > max_turns:
@@ -1150,6 +1150,26 @@ class RoleAgent:
             {"role": "tool", "tool_call_id": call["id"], "content": result}
         )
       left = self.session.time_left()
+      turns_left = max_turns - turns
+      if turns_left == 15:
+        _append_content_note(
+            self.messages[-1],
+            "\n[TURN BUDGET: 15 turns left in this step. Finish exploration and begin "
+            "writing/packaging all required deliverables directly into output/ (never leave final work only in /tmp).]",
+        )
+      elif turns_left == 8:
+        _append_content_note(
+            self.messages[-1],
+            "\n[URGENT — 8 TURNS LEFT: Write/package all required deliverable files "
+            "(output/submission.zip, output/solution.py, output/model.ifc, .docx/.xlsx/.pdf, etc.) "
+            "into output/ NOW and verify with ls -la output/.]",
+        )
+      elif turns_left == 3:
+        _append_content_note(
+            self.messages[-1],
+            "\n[CRITICAL — 3 TURNS LEFT BEFORE TOOL CALLS ARE DISABLED: Immediately copy/serialize "
+            "every verified artifact from /tmp or memory into output/ and verify non-zero file sizes on disk NOW!]",
+        )
       if left is not None:
         _append_content_note(
             self.messages[-1], f"\n[{int(left // 60)} minutes left]"

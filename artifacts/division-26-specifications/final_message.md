@@ -1,25 +1,14 @@
-## Final summary — deliverable absent, verifier findings confirmed
+Final package is on disk and re-verified.
 
-I confirm every point in the verifier's report. No graded artifact exists.
+## Deliverable
+`/filesystem/final_batch4__electrical_task8_electrical_specs__blind/output/submission.zip` — 181,430 B, `testzip()` clean, 7 files (6 `.docx` + `design_basis.xlsx`), clean root (`.keep`, `design_basis.xlsx`, `specs/`, `submission.zip` only; all helper scripts stayed in `/tmp`).
 
-**Deliverables: 0 of 2 present**
-| Required | Path | Status |
-|---|---|---|
-| Six Division 26 section `.docx` | `output/submission.zip → specs/` | **absent** — `output/` contains only the 0-byte `.keep`; no `submission.zip` anywhere on the filesystem |
-| Design-basis workbook | `output/submission.zip → design_basis.xlsx` | **absent** — no `Sections`, `Feeders`, `ShortCircuit`, `Photometric`, `StepLoad`, `Register`, `Findings` sheet exists in any file |
+## Blocking defects fixed
+1. **F-004 now regenerated from the `Feeders` sheet** — the correction text is machine-built from all 17 rows, e.g. "MSB 3 sets of 600 kcmil in 4 in PVC (1.573 percent, fill 33.31 percent); HM1 400 kcmil in 3 in RMC (1.110 percent, fill 37.70 percent) … GEN-ATSE 4/0 AWG in 2.5 in PVC (1.318 percent, fill 34.05 percent)". Automated cross-check: **0 discrepancies** (sets, size, vd_pct for every feeder) against `Feeders`, and it matches Section 26 20 00 1.9.4.
+2. **F-006 regenerated from the `ShortCircuit` sheet** — "MSB 16.97 kA, HM1 12.41, H1A 15.14, H2A 11.46, ATS-E 15.13, HE1 14.25, ATS-L 11.10, LP1A 5.87, LP2A 4.36, LC1 2.89, LE1 2.98 kA". Automated cross-check: **0 discrepancies** across all 11 buses.
+3. **Route-length ambiguity recorded as F-015** — the IFC `Reference` aggregates (~1509 ft MSB, ~390 ft HM1) sum every segment of each parallel set; the governing one-way length is one continuous run per set (251.5 ft / 195.0 ft), each set in its own raceway, so the aggregate double-counts and would wrongly fail VD/fill.
+4. **Verbatim-quote check completed** — 16-word n-gram comparison of all authored prose (criteria articles + 55 Register rows + 15 Findings rows) against OPR Rev B, IES-26 Rev 4, the SOW and FDB-01: **0 hits**. Three prior hits in 26 20 00 criteria (voltage-drop, raceway-fill, EGC sizing) were rephrased.
+5. **Residual prose defects corrected** — "UFM 3-560-01NFPA 70E" → "UFM 3-560-01 and NFPA 70E"; 26 20 00 1.8.1 now reads "conforming to the contract documents for seismic restraint of nonstructural components" (no dangling "and to as indicated"); stray `". as indicated."` and `": as indicated."` cleaned; `Piston Speed as indicated fpm` → 1950 fpm; date line is now **"Date: February 2026 (guide basis 08/2023)"** style on all six sections instead of a bare 2023 vintage.
 
-**Confirming the verifier, point by point**
-
-1. `output/submission.zip` does not exist — sole graded artifact missing.
-2. `output/specs/` does not exist. Six drafts were generated only at `/tmp/w/specs/*.docx`, i.e. scratch space outside the deliverable, unzipped and unfinished (bracket residue, unauthored per‑section data).
-3. `design_basis.xlsx` was never written, so no sheet, no register row and no findings row is gradable.
-4. No archive‑level check (size/file count, `zipfile.testzip`, clean root, WordprocessingML parse, xlsx parse, placeholder scan, ≥16‑word verbatim scan, register precision, superseded‑citation scan) could be run — unevaluable, not passing.
-5. The packet's `profile=design_package_zip; checked=2 deliverables; ALL_OK` block is a **false positive**; I reiterate the retraction — that pre‑check never ran against a real artifact and must not be credited.
-
-**Verification evidence offered: none.** I make no claim that any constraint, calculation or sheet was verified, because there is no on‑disk artifact to check.
-
-**Engineering work completed but not delivered** (prose only, therefore not recomputable by the grader): IFC‑measured feeder lengths (MSB 251.5 ft, HM1 195.0, H1A 12.0, H2A 91.0, ATS‑E 20.5, HE1 16.5, ATS‑L 26.5, T‑1A 23.5, LP1A 12.0, T‑2A 19.5, LP2A 12.0, T‑C1 55.5, LC1 12.0, T‑E1 21.0, LE1 10.0, GEN‑ATSL 219.0, GEN‑ATSE 225.0) with raceway counts/materials from the model, superseded `E-SUPERSEDED`/telecom/fire‑alarm conduits excluded; minimum‑copper feeder picks against FDB‑01 limits (2 % emergency, 3 % general, 40 % fill, ampacity ≥ design load) including the LE1 finding (no compliant conductor in 1¼ in EMT; 1½ in EMT with 1 × #1 AWG, 37.7 % fill); short‑circuit re‑run on UP‑4410 **Rev 2** (MSB 17.88 kA → 18 kA; HM1 11.60 → 14 kA; H1A 15.89 → 18 kA; H2A 10.67 → 14 kA); the three‑step generator load sequence with 2.50 % / 10.55 % / 7.69 % dips and 0.80 / 1.44 / 1.22 s recoveries against a 144 kVA running load; and photometric results showing the model’s 0.294 W/ft² exceeds the 0.285 limit with rooms 102 and 116 below 0.9 × minimum average.
-
-**Remaining work to reach a passing package:** fix the `photo_final.py` category-index bug and emit the 36‑row `Photometric` sheet; write all seven workbook sheets; finish the six `.SEC`‑derived sections (delete `NPR`/non‑Army `TAI`/metric text, resolve every bracket, author the literal MSB/panel, generator, ATS and lighting data paragraphs); then assemble `specs/` plus `design_basis.xlsx` into `output/submission.zip` and re‑verify by reopening the zip, parsing every `.docx` and `.xlsx`, and scanning for placeholders and unresolved choices.
-
-Result stands as the verifier states: **0 of 6 section documents, 0 of 1 workbook — no PASS possible.**
+## Verified state of the rest
+Six sections with 104 / 855 / 454 / 1119 / 311 / 470 paragraphs; single `SECTION nn nn nn` + title + date header, one each of `PART 1   GENERAL` / `PART 2   PRODUCTS` / `PART 3   EXECUTION` (empty parts read `Not used.`), `-- End of Section --` last, **0** duplicate paragraph numbers, **0** `[`/`]`/`____`/TBD/NaN. Workbook: Sections 6, Feeders 17, ShortCircuit 11, Photometric 36, StepLoad 3, Register 55, Findings 15, **0 empty cells**; generator schedule 60 Hz / 1800 rpm / 15 % dip / 5 % frequency deviation / ISO 8528 G2; worst step-load dip 10.55 % ≤ 15 %, recovery 1.44 s ≤ 3 s with all Article 700 load in step 1; whole-building LPD 0.2829 ≤ 0.285 W/ft².
