@@ -134,12 +134,13 @@ PROFILE_GUIDANCE: dict[str, dict[str, str]] = {
         "worker": (
             "BIM / IFC Spatial Workflow:\n"
             "- Inspect drawings/sheets with read_image and verify units vs placement translation units (e.g. mm project units vs m placement vectors in IFC4).\n"
-            "- CRITICAL GEOMETRY GATE: NEVER trust manual placement math or hand-rolled AABB scripts alone. ALWAYS call the built-in `check_ifc_clashes(ifc_path=..., background_ifc=..., tolerance_mm=2.0, insulation_mm=...)` tool on EVERY generated IFC4 file! Iterate until `schema_errors == 0`, `mep_z_min_mm >= 2600` (no 1000x m/mm unit-scale bug), `hard_clash_count == 0`, and `insulation_clash_count == 0` (even 1 hard clash causes ERR_CLASH = 0.0!).\n"
-            "- Verify code clearances (power/telecom >= 300 mm, vertical tray/pipe access headroom >= 300 mm, sprinkler obstruction clearance >= 610 mm) and 100% row/consumer connectivity.\n"
+            "- CRITICAL GEOMETRY GATE: NEVER trust manual placement math or hand-rolled AABB scripts alone. ALWAYS call the built-in `check_ifc_clashes(ifc_path=..., background_ifc=..., tolerance_mm=2.0, insulation_mm=25.4)` tool on EVERY generated IFC4 file! Iterate until `schema_errors == 0`, `mep_z_min_mm >= 2600` (for overhead runs; under-floor plenum Z < 0 is allowed), `hard_clash_count == 0`, `insulation_clash_count == 0`, and `code_violation_count == 0`.\n"
+            "- CRITICAL BUTT-JOINT RULE (avoids same-service junction clashes): When connecting two straight axis-aligned segments of the SAME service at a 90-degree tee or elbow (cable tray, busway, or CHW pipe), NEVER start the branch at the trunk centerline (that creates a solid overlap > 2 mm = ERR_CLASH!). Start the branch at the trunk's OUTER FACE (0.0 to 1.0 mm butt-joint gap) so the network stays connected with ZERO solid overlap!\n"
+            "- Also check background-vs-background clashes (columns vs CRAHs/racks, containment roof panels vs end doors) — `check_ifc_clashes` audits ALL shaped IfcProducts pairwise.\n"
             "- Keep temporary solver scripts in /tmp outside deliverable folders."
         ),
         "verifier": (
-            "Verify BIM/IFC deliverables deterministically: execute any generator script headless (<300s), AND call the built-in `check_ifc_clashes(ifc_path=..., background_ifc=..., tolerance_mm=2.0, insulation_mm=...)` tool to confirm: (1) `schema_errors == 0`, (2) unit scale & Z-elevations (`mep_z_min_mm >= 2600`, NOT ~3 mm), (3) `hard_clash_count == 0` and `insulation_clash_count == 0`, (4) full row/consumer connectivity, and (5) code clearances (300 mm power/telecom & tray headroom, 610 mm sprinkler). Reject if ANY hard clash or unit-scale error exists."
+            "Verify BIM/IFC deliverables deterministically: execute any generator script headless (<300s), AND call the built-in `check_ifc_clashes(ifc_path=..., background_ifc=..., tolerance_mm=2.0, insulation_mm=25.4)` tool to confirm: (1) `schema_errors == 0`, (2) unit scale & Z-elevations (`mep_z_min_mm >= 2600` for overhead runs, NOT ~3 mm), (3) `hard_clash_count == 0` across ALL shaped IfcProducts (including background-vs-background and same-service tee/elbow butt-joints!) and `insulation_clash_count == 0`, (4) `code_violation_count == 0` (2600 mm headroom, 300 mm tray-busway separation, 460 mm sprinkler deflector clearance, 1800 mm PDU dedicated space), and (5) full row/consumer connectivity. Reject if ANY hard clash or unit-scale error exists."
         ),
     },
     "design_package_zip": {
@@ -409,12 +410,12 @@ CORE_TOOLS = [
     ),
     tool_def(
         "check_ifc_clashes",
-        "Run deterministic IFC4 schema validation (express_rules=True), world-space Z-elevation/unit-scale audit, and exact 3D geometry clash detection (ifcopenshell.geom.tree + insulation envelope check) inside the task container.",
+        "Run deterministic IFC4 schema validation (express_rules=True), ALL-PAIRS 3D hard clash detection (>tolerance_mm across all shaped IfcProducts including bg-vs-bg, MEP-vs-bg, cross-service, and same-service tee/elbow overlaps), pipe insulation envelope clash check, and MEP code-compliance audit (headroom >=2600mm, tray-busway >=300mm, sprinkler >=460mm, PDU 1800mm dedicated space).",
         ["ifc_path"],
-        ifc_path={"type": "string", "description": "Path to target IFC4 file (e.g. 'output/mep.ifc')."},
+        ifc_path={"type": "string", "description": "Path to target IFC4 file (e.g. 'output/model.ifc')."},
         background_ifc={"type": "string", "description": "Optional path to separate background/architectural/structural IFC4 file."},
         tolerance_mm={"type": "number", "description": "Hard clash overlap threshold in mm (default 2.0)."},
-        insulation_mm={"type": "number", "description": "Optional radial pipe insulation envelope in mm (e.g. 25.4 for CHW pipes; default 0.0)."},
+        insulation_mm={"type": "number", "description": "Radial pipe insulation envelope in mm (default 25.4 for 1-inch CHW pipe insulation)."},
     ),
     tool_def(
         "write_file",
@@ -1707,9 +1708,9 @@ class RoleAgent:
       ifc_path: str,
       background_ifc: str = "",
       tolerance_mm: float = 2.0,
-      insulation_mm: float = 0.0,
+      insulation_mm: float = 25.4,
   ) -> str:
-    """Runs deterministic IFC4 schema + exact 3D world-space clash detection in-container."""
+    """Runs deterministic IFC4 schema + ALL-PAIRS 3D clash + MEP code-compliance audit."""
     resolved = self._resolve(ifc_path)
     resolved_bg = self._resolve(background_ifc) if background_ifc else ""
     tol = max(0.1, float(tolerance_mm))
@@ -1733,10 +1734,12 @@ SKIP_TYPES = {"IfcSpace", "IfcOpeningElement", "IfcSite", "IfcBuilding", "IfcBui
 MEP_TYPES = {
     "IfcPipeSegment", "IfcPipeFitting", "IfcDuctSegment", "IfcDuctFitting",
     "IfcCableCarrierSegment", "IfcCableCarrierFitting", "IfcCableSegment", "IfcCableFitting",
-    "IfcFlowSegment", "IfcFlowFitting", "IfcFlowController", "IfcFlowTerminal",
-    "IfcDistributionFlowElement", "IfcEnergyConversionDevice",
+    "IfcFlowSegment", "IfcFlowFitting", "IfcFlowController",
+    "IfcDistributionFlowElement",
 }
 PIPE_TYPES = {"IfcPipeSegment", "IfcPipeFitting"}
+TRAY_TYPES = {"IfcCableCarrierSegment", "IfcCableCarrierFitting"}
+BUSWAY_TYPES = {"IfcCableSegment", "IfcCableFitting"}
 
 model = ifcopenshell.open(ifc_path)
 logger = ifcopenshell.validate.json_logger()
@@ -1749,13 +1752,6 @@ schema_errors = [str(s.get("message", s))[:240] for s in getattr(logger, "statem
 def extract_shapes(m, tag):
     settings = ifcopenshell.geom.settings()
     settings.set(settings.USE_WORLD_COORDS, True)
-    tree = ifcopenshell.geom.tree()
-    sys_map = {}
-    for rel in m.by_type("IfcRelAssignsToGroup"):
-        grp = getattr(rel, "RelatingGroup", None)
-        gname = getattr(grp, "Name", "") or (grp.is_a() if grp else "")
-        for obj in getattr(rel, "RelatedObjects", []) or []:
-            sys_map[obj.id()] = gname
     items = []
     for elem in m.by_type("IfcProduct"):
         et = elem.is_a()
@@ -1768,155 +1764,169 @@ def extract_shapes(m, tag):
                 continue
             mn = verts.min(axis=0)
             mx = verts.max(axis=0)
-            tree.add_element(shape)
+            name = getattr(elem, "Name", "") or f"#{elem.id()}"
+            obj_type = getattr(elem, "ObjectType", "") or ""
+            low = f"{et} {name} {obj_type}".lower()
             items.append({
-                "elem": elem,
                 "id": elem.id(),
-                "guid": getattr(elem, "GlobalId", ""),
                 "type": et,
-                "name": getattr(elem, "Name", "") or f"#{elem.id()}",
-                "sys": sys_map.get(elem.id(), ""),
+                "name": name,
                 "tag": tag,
                 "is_mep": et in MEP_TYPES,
                 "is_pipe": et in PIPE_TYPES,
+                "is_tray": et in TRAY_TYPES or ("tray" in low and et in MEP_TYPES),
+                "is_busway": et in BUSWAY_TYPES or ("busway" in low and et in MEP_TYPES),
+                "is_sprinkler": et == "IfcFireSuppressionTerminal" or "sprinkler" in low,
+                "is_pdu": "pdu" in low and et not in MEP_TYPES,
                 "min": mn,
                 "max": mx,
             })
         except Exception:
             continue
-    return items, tree
+    return items
 
-items, tree = extract_shapes(model, "main")
-bg_items = []
-bg_tree = None
-if bg_path and os.path.exists(bg_path):
-    bg_model = ifcopenshell.open(bg_path)
-    bg_items, bg_tree = extract_shapes(bg_model, "bg")
+items = extract_shapes(model, "main")
+bg_items = extract_shapes(ifcopenshell.open(bg_path), "bg") if (bg_path and os.path.exists(bg_path)) else []
+all_items = items + bg_items
 
 mep_items = [it for it in items if it["is_mep"]]
-other_main = [it for it in items if not it["is_mep"]]
-mep_z_min = float(min((it["min"][2] for it in mep_items), default=0.0))
-mep_z_max = float(max((it["max"][2] for it in mep_items), default=0.0))
+overhead_mep = [it for it in mep_items if it["max"][2] > 0.0]
+mep_z_min = float(min((it["min"][2] for it in overhead_mep), default=0.0))
+mep_z_max = float(max((it["max"][2] for it in overhead_mep), default=0.0))
 scale_warning = ""
-if mep_items and mep_z_max < 200.0:
+if overhead_mep and mep_z_max < 200.0:
     scale_warning = f"CRITICAL 1000x UNIT SCALE BUG: mep_z_max={mep_z_max:.2f} mm (looks like meters instead of mm!)"
-elif mep_items and mep_z_min < 2400.0:
-    scale_warning = f"LOW OVERHEAD CLEARANCE: mep_z_min={mep_z_min:.1f} mm (< 2400 mm AFF)"
+elif overhead_mep and mep_z_min < 2600.0:
+    scale_warning = f"HEADROOM VIOLATION: overhead mep_z_min={mep_z_min:.1f} mm (< 2600 mm AFF)"
 
 def fmt_box(it):
     return [round(float(x), 1) for x in (*it["min"], *it["max"])]
 
-def same_system_adjacent(a, b):
-    if a["tag"] != b["tag"]:
-        return False
-    if a["sys"] and a["sys"] == b["sys"]:
-        return True
-    # Same service prefix (e.g. CHWS_*, CHWR_*, PWR_*, TEL_*, FP_*) within same family
-    pa = a["name"].split("_")[0].split("-")[0].lower()
-    pb = b["name"].split("_")[0].split("-")[0].lower()
-    if pa and pa == pb and (a["is_mep"] and b["is_mep"]):
-        return True
-    return False
-
+# 1. ALL-PAIRS hard clash detection (> tol_mm on all 3 axes) across EVERY shaped IfcProduct
 hard_clashes = []
-seen = set()
-
-# 1. Exact mesh clash via ifcopenshell.geom.tree when available (main model)
-id_to_item = {it["id"]: it for it in items}
-used_mesh_tree = False
-if hasattr(tree, "clash_intersection_many") and mep_items:
-    try:
-        mep_objs = [it["elem"] for it in mep_items]
-        all_objs = [it["elem"] for it in items]
-        clashes = tree.clash_intersection_many(mep_objs, all_objs, tolerance=tol_mm / 1000.0, check_all=True)
-        used_mesh_tree = True
-        for cl in clashes:
-            ea, eb = cl.a.get_element(), cl.b.get_element()
-            if ea.id() == eb.id():
-                continue
-            key = (min(ea.id(), eb.id()), max(ea.id(), eb.id()))
-            if key in seen:
-                continue
-            ia, ib = id_to_item.get(ea.id()), id_to_item.get(eb.id())
-            if not ia or not ib or same_system_adjacent(ia, ib):
-                continue
-            seen.add(key)
-            ov = np.minimum(ia["max"], ib["max"]) - np.maximum(ia["min"], ib["min"])
-            hard_clashes.append({
-                "kind": "mesh",
-                "a": f"{ia['type']}:{ia['name']}",
-                "b": f"{ib['type']}:{ib['name']}",
-                "a_bbox_mm": fmt_box(ia),
-                "b_bbox_mm": fmt_box(ib),
-                "overlap_mm": [round(float(x), 1) for x in ov],
-            })
-    except Exception:
-        used_mesh_tree = False
-
-# 2. Cross-file (main MEP vs background IFC) + fallback/insulation envelope AABB check
-insulation_clashes = []
-check_targets = bg_items if bg_items else ([] if used_mesh_tree else items)
-for a in mep_items:
-    for b in check_targets:
-        if a["tag"] == b["tag"] and a["id"] == b["id"]:
-            continue
-        if same_system_adjacent(a, b):
-            continue
-        key = (f"{a['tag']}:{a['id']}", f"{b['tag']}:{b['id']}")
-        rkey = (key[1], key[0])
-        if key in seen or rkey in seen:
-            continue
+by_category = {"bg_vs_bg": 0, "mep_vs_bg": 0, "mep_cross_service": 0, "same_service_junction": 0}
+n = len(all_items)
+for i in range(n):
+    a = all_items[i]
+    for j in range(i + 1, n):
+        b = all_items[j]
         ov = np.minimum(a["max"], b["max"]) - np.maximum(a["min"], b["min"])
         if ov[0] > tol_mm and ov[1] > tol_mm and ov[2] > tol_mm:
-            seen.add(key)
-            hard_clashes.append({
-                "kind": "aabb_cross" if a["tag"] != b["tag"] else "aabb",
+            if not a["is_mep"] and not b["is_mep"]:
+                cat = "bg_vs_bg"
+            elif a["is_mep"] != b["is_mep"]:
+                cat = "mep_vs_bg"
+            elif a["type"] == b["type"]:
+                cat = "same_service_junction"
+            else:
+                cat = "mep_cross_service"
+            by_category[cat] += 1
+            entry = {
+                "category": cat,
                 "a": f"{a['type']}:{a['name']}",
                 "b": f"{b['type']}:{b['name']}",
                 "a_bbox_mm": fmt_box(a),
                 "b_bbox_mm": fmt_box(b),
                 "overlap_mm": [round(float(x), 1) for x in ov],
-            })
+            }
+            if cat == "same_service_junction":
+                entry["fix_hint"] = "Butt-join branch to trunk OUTER FACE (0-1mm gap, overlap <=2mm), not trunk centerline"
+            hard_clashes.append(entry)
 
+# 2. Pipe insulation envelope clashes (+ins_mm radial on pipes vs non-pipe elements)
+insulation_clashes = []
 if ins_mm > 0.0:
-    all_targets = items + bg_items
     for a in mep_items:
         if not a["is_pipe"]:
             continue
         a_min = a["min"] - ins_mm
         a_max = a["max"] + ins_mm
-        for b in all_targets:
+        for b in all_items:
             if a["tag"] == b["tag"] and a["id"] == b["id"]:
                 continue
-            if same_system_adjacent(a, b):
+            if b["is_pipe"]:
                 continue
-            b_pad = ins_mm if b["is_pipe"] else 0.0
-            ov = np.minimum(a_max, b["max"] + b_pad) - np.maximum(a_min, b["min"] - b_pad)
+            ov = np.minimum(a_max, b["max"]) - np.maximum(a_min, b["min"])
             if ov[0] > tol_mm and ov[1] > tol_mm and ov[2] > tol_mm:
                 insulation_clashes.append({
-                    "kind": f"insulation_{ins_mm:.1f}mm",
                     "a": f"{a['type']}:{a['name']}",
                     "b": f"{b['type']}:{b['name']}",
-                    "a_bbox_mm": fmt_box(a),
-                    "b_bbox_mm": fmt_box(b),
-                    "overlap_mm": [round(float(x), 1) for x in ov],
+                    "overlap_with_insulation_mm": [round(float(x), 1) for x in ov],
+                })
+
+# 3. MEP Code-Compliance Checks (headroom, tray-busway 300mm, sprinkler 460mm, PDU 1800mm)
+code_violations = []
+for a in overhead_mep:
+    if a["min"][2] < 2600.0 - 0.5:
+        code_violations.append({
+            "rule": "clear_height_2600mm",
+            "elem": f"{a['type']}:{a['name']}",
+            "z_min_mm": round(float(a["min"][2]), 1),
+        })
+
+trays = [it for it in mep_items if it["is_tray"]]
+busways = [it for it in mep_items if it["is_busway"]]
+for t in trays:
+    for bw in busways:
+        gap = np.maximum(0.0, np.maximum(t["min"] - bw["max"], bw["min"] - t["max"]))
+        if gap[0] < 299.5 and gap[1] < 299.5 and gap[2] < 299.5:
+            code_violations.append({
+                "rule": "tray_busway_300mm",
+                "a": f"{t['type']}:{t['name']}",
+                "b": f"{bw['type']}:{bw['name']}",
+                "axis_gaps_mm": [round(float(x), 1) for x in gap],
+            })
+
+sprinklers = [it for it in all_items if it["is_sprinkler"]]
+for sp in sprinklers:
+    sp_z = float(sp["min"][2])
+    for m in overhead_mep:
+        # Horizontal overlap with sprinkler head footprint (or within 150mm radius)
+        hgap_x = max(0.0, max(m["min"][0] - sp["max"][0], sp["min"][0] - m["max"][0]))
+        hgap_y = max(0.0, max(m["min"][1] - sp["max"][1], sp["min"][1] - m["max"][1]))
+        if hgap_x < 150.0 and hgap_y < 150.0:
+            v_clear = sp_z - float(m["max"][2])
+            if -50.0 < v_clear < 460.0:
+                code_violations.append({
+                    "rule": "sprinkler_460mm_clearance",
+                    "sprinkler": f"{sp['type']}:{sp['name']}",
+                    "mep": f"{m['type']}:{m['name']}",
+                    "vertical_clearance_mm": round(v_clear, 1),
+                })
+
+pdus = [it for it in all_items if it["is_pdu"]]
+pipes = [it for it in mep_items if it["is_pipe"]]
+for pdu in pdus:
+    for p in pipes:
+        hgap_x = max(0.0, max(p["min"][0] - pdu["max"][0], pdu["min"][0] - p["max"][0]))
+        hgap_y = max(0.0, max(p["min"][1] - pdu["max"][1], pdu["min"][1] - p["max"][1]))
+        if hgap_x <= 0.0 and hgap_y <= 0.0:
+            v_above = float(p["min"][2]) - float(pdu["max"][2])
+            if 0.0 <= v_above < 1800.0:
+                code_violations.append({
+                    "rule": "pdu_1800mm_dedicated_space",
+                    "pdu": f"{pdu['type']}:{pdu['name']}",
+                    "pipe": f"{p['type']}:{p['name']}",
+                    "z_above_pdu_mm": round(v_above, 1),
                 })
 
 out = {
     "ifc_path": ifc_path,
     "background_ifc": bg_path or None,
-    "mesh_tree_used": used_mesh_tree,
     "schema_errors": len(schema_errors),
     "schema_error_samples": schema_errors[:5],
+    "total_shaped_products": len(all_items),
     "mep_shaped_count": len(mep_items),
-    "other_shaped_count": len(other_main) + len(bg_items),
     "mep_z_min_mm": round(mep_z_min, 1),
     "mep_z_max_mm": round(mep_z_max, 1),
     "scale_warning": scale_warning,
     "hard_clash_count": len(hard_clashes),
+    "hard_clashes_by_category": by_category,
     "insulation_clash_count": len(insulation_clashes),
-    "top_hard_clashes": hard_clashes[:20],
+    "code_violation_count": len(code_violations),
+    "top_hard_clashes": hard_clashes[:25],
     "top_insulation_clashes": insulation_clashes[:10],
+    "top_code_violations": code_violations[:15],
 }
 print(json.dumps(out, indent=2))
 """
