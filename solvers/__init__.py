@@ -1,0 +1,41 @@
+"""Offline deterministic engineering & physics solvers for PELE Harness v3."""
+
+from .dm_solvers import (
+    DM_CLI_PATH,
+    DM_TOOL_EXECUTORS,
+    DM_TOOL_NAMES,
+    DM_TOOL_SCHEMAS,
+    dm_check_voxel_clearance,
+    dm_health_check,
+    dm_solve_circuit,
+    dm_solve_frame3d,
+    dm_solve_thermal,
+    dm_solve_truss,
+    execute_dm_tool,
+    execute_dm_tool_async,
+    find_node_binary,
+    get_dm_tool_schemas,
+    is_dm_tool,
+    run_dm_solver,
+    run_dm_solver_async,
+)
+
+__all__ = [
+    "DM_CLI_PATH",
+    "DM_TOOL_EXECUTORS",
+    "DM_TOOL_NAMES",
+    "DM_TOOL_SCHEMAS",
+    "dm_check_voxel_clearance",
+    "dm_health_check",
+    "dm_solve_circuit",
+    "dm_solve_frame3d",
+    "dm_solve_thermal",
+    "dm_solve_truss",
+    "execute_dm_tool",
+    "execute_dm_tool_async",
+    "find_node_binary",
+    "get_dm_tool_schemas",
+    "is_dm_tool",
+    "run_dm_solver",
+    "run_dm_solver_async",
+]

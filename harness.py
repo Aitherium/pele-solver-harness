@@ -1,12 +1,20 @@
-"""Multi-role PELE engineering harness with deterministic G=1 verification.
+"""Multi-role PELE v3 engineering harness with deterministic G=1 verification.
 
 Combines:
   - Resilient streaming Chat Completions + Responses API transport
-  - Model-family compliance (Claude cache_control & signed thinking_blocks,
-    Gemini extra_content thought signatures & reasoning_effort="high")
-  - Two-stage context compaction (compact() + cut_unread()) and remedy()
-  - Planner -> Optimizer/Builder Worker -> Fresh-Context Verifier loop
-  - Automatic offline/probe deterministic mode via optimizer.py & verifier.py
+  - Full model-family compliance per latest PLE `docs/models.md`:
+      * Gemini 4 Neon / Hydrogen / Helium (`xhigh` reasoning, 1M context, 65536 output)
+      * Gemini 4 Argon / Carbon (`high` reasoning cap, 1M context, 65536 output)
+      * Claude Opus 5.5 (`max` reasoning, ephemeral `cache_control` on system + newest,
+        zero forbidden sampling/thinking/forced-tool params, 32000 output)
+      * Local AitherZeal-35B / Qwen / DeepSeek sampling guardrails
+  - AitherOS PELE stack (`pele_aither`):
+      * P2 Revolving-Door Context Budget (pinned rules/constraints/deliverables never lost)
+      * Turn-0 Auto-Intake + hybrid BM25/trigram `search_task_docs` with line citations
+      * `optimize_g1_design` (WorldModelOptimizer surrogate + SciPy HiGHS/SLSQP/DE)
+      * `deliverable_guard` (strict tool-call validation, A-B-A-B stall breaker, oracle)
+  - Offline DarkMatter deterministic physics solvers (`solvers.dm_solvers`)
+  - Incremental deliverable checkpointing + Adversarial Fresh-Context Verifier loop
 """
 
 from __future__ import annotations
@@ -14,13 +22,14 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import dataclasses
 import importlib
 import json
 import os
+from pathlib import Path
 import posixpath
 import re
 import shlex
-import sys
 import types
 from typing import Any, Sequence
 
@@ -47,11 +56,23 @@ def __getattr__(name: str) -> Any:
       "cad_adapters",
       "harbor_tools",
       "physics_verifiers",
+      "pele_aither",
   ):
     return _lazy_mod(name)
   raise AttributeError(name)
 
-MAX_EFFORT_MODELS = ("claude", "glm", "gpt-6", "deepseek-v4")
+XHIGH_EFFORT_MODELS = ("gemini-4-neon", "gemini-4-hydrogen", "gemini-helium")
+MAX_EFFORT_MODELS = ("claude", "glm", "gpt-6")
+NO_EFFORT_MODELS = ("deepseek", "bonsai", "zeal", "qwen", "llama", "gemma")
+GEMINI_1M_MODELS = ("gemini-4-", "gemini-helium", "gemini-3")
+CLAUDE_FORBIDDEN_PARAMS = frozenset({
+    "temperature",
+    "top_p",
+    "top_k",
+    "budget_tokens",
+    "presence_penalty",
+    "frequency_penalty",
+})
 RESPONSES_MODELS = ("gpt-6",)
 RESPONSES_ONLY = re.compile(
     r"/v1/responses|not supported.{0,80} in /v1/chat/completions"
@@ -134,13 +155,14 @@ PROFILE_GUIDANCE: dict[str, dict[str, str]] = {
         "worker": (
             "BIM / IFC Spatial Workflow:\n"
             "- Inspect drawings/sheets with read_image and verify units vs placement translation units (e.g. mm project units vs m placement vectors in IFC4).\n"
-            "- CRITICAL GEOMETRY GATE: NEVER trust manual placement math or hand-rolled AABB scripts alone. ALWAYS call the built-in `check_ifc_clashes(ifc_path=..., background_ifc=..., tolerance_mm=2.0, insulation_mm=25.4)` tool on EVERY generated IFC4 file! Iterate until `schema_errors == 0`, `mep_z_min_mm >= 2600` (for overhead runs; under-floor plenum Z < 0 is allowed), `hard_clash_count == 0`, `insulation_clash_count == 0`, and `code_violation_count == 0`.\n"
-            "- CRITICAL BUTT-JOINT RULE (avoids same-service junction clashes): When connecting two straight axis-aligned segments of the SAME service at a 90-degree tee or elbow (cable tray, busway, or CHW pipe), NEVER start the branch at the trunk centerline (that creates a solid overlap > 2 mm = ERR_CLASH!). Start the branch at the trunk's OUTER FACE (0.0 to 1.0 mm butt-joint gap) so the network stays connected with ZERO solid overlap!\n"
-            "- Also check background-vs-background clashes (columns vs CRAHs/racks, containment roof panels vs end doors) — `check_ifc_clashes` audits ALL shaped IfcProducts pairwise.\n"
+            "- CRITICAL GEOMETRY GATE: NEVER trust manual placement math or hand-rolled AABB scripts alone. ALWAYS call the built-in `check_ifc_clashes(ifc_path=..., background_ifc=..., tolerance_mm=2.0, insulation_mm=25.4)` tool on EVERY generated IFC4 file! Iterate until `schema_errors == 0`, `mep_z_min_mm >= 2600` (for overhead runs; under-floor plenum Z < 0 is allowed), `hard_clash_count == 0`, `bvh_clash_count == 0`, `coplanar_touch_count == 0`, `insulation_clash_count == 0`, and `code_violation_count == 0`.\n"
+            "- CRITICAL ZERO-CLEARANCE / COPLANAR BVH RULE (prevents ERR_CLASH=0.0): Exact `0.0 mm` flush/coplanar face contact between ANY two distinct solids (walls vs slabs/access floor, equipment/CRAHs vs walls/columns, or MEP segments vs junctions) triggers BVH triangle-mesh collisions (`allow_touching=False`). ALWAYS maintain explicit positive clearance (`>= 1–5 mm`) between distinct non-joined solids and verify `bvh_clash_count == 0` and `coplanar_touch_count == 0`.\n"
+            "- CRITICAL BUTT-JOINT RULE (avoids same-service junction clashes): When connecting two straight axis-aligned segments of the SAME service at a 90-degree tee or elbow (cable tray, busway, or CHW pipe), NEVER start the branch at the trunk centerline (creates solid overlap) and NEVER touch at exact `0.0 mm` flush (triggers BVH). Start the branch `1.0 to 2.0 mm` outside the trunk's OUTER FACE so the network stays connected within connectivity tolerance with ZERO solid overlap and ZERO BVH touch!\n"
+            "- STACKED MEP & CLEAR-HEIGHT RULES: Maintain `>= 300 mm` vertical clearance between stacked MEP runs (both overhead AND in under-floor plenums, especially cable trays stacked above/below pipes or busways) and keep overhead runs/fixtures `>= 2600 mm` AFF where clear-height rules apply.\n"
             "- Keep temporary solver scripts in /tmp outside deliverable folders."
         ),
         "verifier": (
-            "Verify BIM/IFC deliverables deterministically: execute any generator script headless (<300s), AND call the built-in `check_ifc_clashes(ifc_path=..., background_ifc=..., tolerance_mm=2.0, insulation_mm=25.4)` tool to confirm: (1) `schema_errors == 0`, (2) unit scale & Z-elevations (`mep_z_min_mm >= 2600` for overhead runs, NOT ~3 mm), (3) `hard_clash_count == 0` across ALL shaped IfcProducts (including background-vs-background and same-service tee/elbow butt-joints!) and `insulation_clash_count == 0`, (4) `code_violation_count == 0` (2600 mm headroom, 300 mm tray-busway separation, 460 mm sprinkler deflector clearance, 1800 mm PDU dedicated space), and (5) full row/consumer connectivity. Reject if ANY hard clash or unit-scale error exists."
+            "Verify BIM/IFC deliverables deterministically: execute any generator script headless (<300s), AND call the built-in `check_ifc_clashes(ifc_path=..., background_ifc=..., tolerance_mm=2.0, insulation_mm=25.4)` tool to confirm: (1) `schema_errors == 0`, (2) unit scale & Z-elevations (`mep_z_min_mm >= 2600` for overhead runs, NOT ~3 mm), (3) `hard_clash_count == 0`, `bvh_clash_count == 0`, and `coplanar_touch_count == 0` across ALL shaped IfcProducts (including background-vs-background flush walls/slabs/equipment and same-service tee/elbow junctions!) plus `insulation_clash_count == 0`, (4) `code_violation_count == 0` (2600 mm clear height including overhead fixtures, 300 mm stacked-MEP/tray_stack_headroom both overhead & under-floor, 300 mm tray-busway separation, 460 mm sprinkler deflector clearance, 1800 mm PDU dedicated space), and (5) full row/consumer connectivity. Reject if ANY hard clash, BVH collision, coplanar touch, or unit-scale error exists."
         ),
     },
     "design_package_zip": {
@@ -154,42 +176,53 @@ PROFILE_GUIDANCE: dict[str, dict[str, str]] = {
             "Design Package Workflow:\n"
             "- Stage a complete, valid submission.zip early at the exact target path, then iterate and improve in place.\n"
             "- Put all scratch/optimization scripts in /tmp (NEVER leave helper scripts inside deliverable folders).\n"
+            "- EXHAUSTIVE DISCRETE + OPERATING-POINT ENUMERATION (TOP-5 AUDIT): For discrete-catalog engineering selection tasks, NEVER prune alternatives by hand — enumerate the full Cartesian catalog x operating-point space in Python, print the top-5 compliant candidates with their tightest constraint margins, and verify every objective/LCC/cost term directly against the governing spec equations.\n"
+            "- INTERIOR-FEASIBILITY & KNIFE-EDGE MARGIN RULE (prevents G=0 boundary cliffs): Flag ANY hard constraint (<= cap or >= floor) with < 1.0% safety margin as a HIGH-RISK BOUNDARY. Whenever the #1 candidate sits within < 1.0% of any hard cap/floor, verify the exact governing physics equation with zero simplifying approximations AND inspect the next strictly-interior candidate (>= 1.0% safety margin) — a tiny overrun triggers G=0 (forfeiting 0.60 pts) whereas an interior compliant optimum preserves G=1.\n"
+            "- RASTER DRAWING TAKEOFF GATE: For dense raster/PDF drawing symbol takeoffs, inspect the legend and high-DPI `read_image(..., crop=...)` tiles visually AND render numbered detection overlays to `/tmp/overlay.png` and verify them via `read_image` before finalizing device/symbol counts.\n"
+            "- EQUILIBRIUM & MONOTONICITY GATE: Validate custom FEM/structural/hydraulic scripts against any published worked example (< 1%), enforce global equilibrium (sum(F)=0, sum(M)=0), verify physical monotonicity (e.g., adding load or torsion cannot reduce peak demand), and cross-check with `dm_solve_*` where applicable.\n"
             "- Enforce register hygiene: 1 requirement per row, zero empty/placeholder tokens, zero superseded-document citations as governing authority.\n"
-            "- Respect exact workbook rules (live '=' formulas when required vs stored numeric values when formulas are disallowed), DXF TEXT/MTEXT rules, and original paraphrased prose (<16-word overlap)."
+            "- Respect exact workbook rules (live '=' formulas when required vs stored numeric values when formulas are disallowed, always recalculated via LibreOffice `soffice` so `data_only=True` cached values are populated), DXF TEXT/MTEXT rules, and original paraphrased prose (<16-word overlap).\n"
+            "- EXPLICIT DESIGN-BASIS CLARITY: In `design_basis.md` (and primary technical memos), include a dedicated 'Governing Criteria, Discrepancy Resolutions & Key Design Decisions' section stating each governing code/edition/rule, rejected superseded alternative, discrete convention (numbering/naming/layer rules), and final computed value in explicit, self-contained prose sentences (with exact clause & value) so any reviewer can verify and quote the basis verbatim."
         ),
         "verifier": (
-            "Verify archive limits (<=25 MB, <=200 files, zipfile.testzip, clean root), register precision & zero superseded citations, Excel formula vs stored-value contracts, DXF TEXT/MTEXT entities, zero placeholders (TBD/TBA/XXX/TODO/NaN/Inf), and >=16-word verbatim quote absence."
+            "Verify archive limits (<=25 MB, <=200 files, zipfile.testzip, clean root), register precision & zero superseded citations, Excel formula vs stored-value contracts (data_only=True cached values non-None), DXF TEXT/MTEXT entities, zero placeholders (TBD/TBA/XXX/TODO/NaN/Inf), >=16-word verbatim quote absence, exhaustive discrete top-5 candidate & objective-equation verification (never trusting pruned hand selection), knife-edge interior feasibility (re-check any hard constraint with < 1.0% margin using exact unsimplified physics and inspect the next strictly-interior candidate), primary-source clause spot-check on discrete conventions, and explicit self-contained 'Governing Criteria, Discrepancy Resolutions & Key Design Decisions' statements in design_basis.md."
         ),
     },
     "mcp_world_env": {
         "planner": (
             "Task profile: MCP World-Environment Engineering Audit & State Mutation.\n"
-            "- Inventory ALL MCP servers and workspace files first (use mcp_find with server prefixes or '*' so no tool is missed).\n"
-            "- Extract exact target .docx path/filename (must be the single delivered Word document), required template headings/comments/styles, FINAL_MESSAGE.md requirements, and any required OpenProject work packages/journals or Nextcloud uploads."
+            "- Inventory ALL MCP servers and app prefixes first (check the Turn-0 app-grouped MCP summary; use mcp_find with app prefixes like 'mail', 'calendar', 'wiki', 'nextcloud', 'openproject' so no app is missed).\n"
+            "- POLLING HYGIENE: Probe each live MCP app ONCE during discovery to record whether it has relevant records; NEVER waste turns repeatedly polling an already-verified empty app (e.g. empty inbox/calendar).\n"
+            "- Extract exact target .docx path/filename (must be the single newly delivered Word document — NEVER delete pre-existing input reference .docx files!), required template headings/comments/styles, FINAL_MESSAGE.md requirements, and any required OpenProject work packages/journals or Nextcloud uploads."
         ),
         "worker": (
             "MCP World-Environment Workflow:\n"
-            "- Exhaustively query all relevant MCP servers (mail, calendar, wiki, OpenProject, Nextcloud, PDFs, spreadsheets, CAD) before drafting conclusions.\n"
-            "- Produce EXACTLY ONE target .docx at the requested path — never leave backup, draft, or v1 .docx files in the deliverable tree.\n"
+            "- Exhaustively query every distinct live MCP app (mail, calendar, wiki, OpenProject, Nextcloud, PDFs, spreadsheets, CAD) once before drafting conclusions; do not repeatedly re-poll apps confirmed empty.\n"
+            "- MCP PAGINATION COMPLETENESS RULE: Always drain paginated MCP list/search endpoints (`offset`/`page`/`next_cursor` loop until exhausted) and cross-check live MCP records against `/filesystem` `.eml`/`.pdf`/`.xlsx` files before issuing any go/no-go determination.\n"
+            "- NEGATIVE-RECORD & LEGAL-AUTHORIZATION FINDINGS: Whenever exhaustive search of workspace files and MCP apps finds NO easement, license, permit, executed agreement, waiver, or agency coordination/approval record authorizing a proposed routing, discharge, or modification, STATE THAT ABSENCE EXPLICITLY in the memo (never leave missing legal/regulatory authority implicit).\n"
+            "- END-TO-END PHYSICAL & CONTROL-BYPASS CONSEQUENCES: Explicitly trace whether any emergency, overflow, contingency, or backfeed path bypasses primary controls, protection, or metering and discharges/energizes uncontrolled or additive to normal metered paths.\n"
+            "- Produce EXACTLY ONE newly created target .docx at the requested path — never leave backup, draft, or v1 .docx files in the deliverable tree, and NEVER delete pre-existing project input .docx files.\n"
             "- Verify FINAL_MESSAGE.md completeness and confirm live OpenProject journals/WPs and Nextcloud file uploads/checksums match the delivered .docx via MCP before finishing."
         ),
         "verifier": (
-            "Verify exact single target .docx readability (no duplicate/backup .docx files anywhere in workspace), FINAL_MESSAGE.md accuracy, zero placeholders, and live MCP state parity (OpenProject work packages/journals and Nextcloud uploaded file match)."
+            "Verify exact single newly delivered target .docx readability (zero duplicate/draft/backup deliverable .docx files; pre-existing input .docx files untouched), FINAL_MESSAGE.md accuracy, zero placeholders, explicit statement of any negative-record/legal-authorization absences and physical control-bypass consequences, and live MCP state parity (OpenProject work packages/journals and Nextcloud uploaded file match)."
         ),
     },
     "rubric_audit_memo": {
         "planner": (
             "Task profile: Engineering Audit & Technical Memorandum.\n"
-            "- Inspect all workspace files (PDFs, spreadsheets, emails, CAD/simulation files) and extract every governing document, numerical check, discrepancy, and exact target deliverable path (.docx / modified files / FINAL_MESSAGE.md).\n"
+            "- Inspect all workspace files (PDFs, spreadsheets, emails, CAD/simulation files) and extract every governing document, numerical check, discrepancy, missing authorization/record, physical control-bypass risk, and exact target deliverable path (.docx / modified files / FINAL_MESSAGE.md).\n"
             "- Avoid forcing LP/MILP formulations where the deliverable is an evidence-grounded technical audit or specification review."
         ),
         "worker": (
             "Engineering Audit Workflow:\n"
             "- Recompute all cited engineering numbers in /tmp Python scripts from primary workspace evidence; state verified gaps/missing records explicitly without inventing unsupported multipliers or data.\n"
-            "- Deliver a clean, single readable .docx at the exact target path (zero duplicate/draft .docx files) and complete FINAL_MESSAGE.md if requested, with zero placeholders."
+            "- NEGATIVE-RECORD & LEGAL-AUTHORIZATION FINDINGS: Explicitly state when the project record contains NO easement, license, permit, executed agreement, waiver, or agency coordination/approval record authorizing a proposed routing, discharge, or action — never leave absence of authority implicit.\n"
+            "- END-TO-END PHYSICAL & CONTROL-BYPASS CONSEQUENCES: Explicitly trace whether any emergency, overflow, contingency, or backfeed path bypasses primary controls, protection, or metering and acts uncontrolled or additive to normal paths.\n"
+            "- Deliver a clean, single newly created readable .docx at the exact target path (zero duplicate/draft deliverable .docx files; never delete pre-existing input .docx files) and complete FINAL_MESSAGE.md if requested, with zero placeholders."
         ),
         "verifier": (
-            "Verify every cited figure against primary workspace files, confirm single readable target .docx (zero duplicate/draft .docx files), verify FINAL_MESSAGE.md if present, and confirm zero placeholders."
+            "Verify every cited figure against primary workspace files, confirm explicit documentation of any negative-record/legal-authorization absences and physical control-bypass consequences, confirm single readable newly delivered target .docx (zero duplicate/draft deliverable .docx files), verify FINAL_MESSAGE.md if present, and confirm zero placeholders."
         ),
     },
 }
@@ -227,16 +260,10 @@ def classify_task_profile(
       for kw in (
           "submission.zip",
           "constraint_register",
-          "design_basis.md",
+          "design_basis",
           "register.csv",
-          "paper_score",
-          "wire_schedule",
-          "calc_book",
-          "mop.md",
-          "diaphragm_plan.dxf",
-          "roof_deck_plan.dxf",
-          "ct_schedule",
-          "specs/*.docx",
+          ".dxf",
+          "output/submission",
       )
       if kw in combined
   )
@@ -253,36 +280,43 @@ def classify_task_profile(
 
 
 PLANNER_PROMPT = """You plan an engineering task that another engineer will carry out in a Linux container with no internet access.
-Inspect the task files with your read-only tools (bash starts in {workdir}, read_file, read_image), but do not create or modify any file.{mcp}
+Turn-0 Auto-Intake has already scanned the workspace tree, indexed workspace documents for `search_task_docs`, and inventoried MCP servers.
+Inspect the task files with your read-only tools (bash starts in {workdir}, search_task_docs, read_file, read_image, check_ifc_clashes, verify_deliverables), but do not create or modify any file.{mcp}
 {profile_guidance}
 Extract and return a structured engineering specification covering:
-1. Exact deliverable paths, required archive/directory structure, and file formats (never .odt/.ods).
+1. Exact deliverable paths, required archive/directory structure, and file formats (never .odt/.ods; for .xlsx workbooks with formulas, plan LibreOffice `soffice --headless --convert-to xlsx` recalculation so `data_only=True` cached values are populated).
 2. Every hard constraint (safety, code/regulatory limits, clearances, schema/register/state contracts) where violation sets G=0 or fails criteria.
-3. Quantitative/optimization structure or audit methodology, baseline references if present, and exact tool/MCP evidence sources.
+3. Quantitative/optimization structure (`optimize_g1_design` or deterministic DarkMatter/SciPy solvers) or audit methodology, baseline references if present, and exact tool/MCP evidence sources.
 4. Concrete deterministic verification checks to prove compliance and deliverable integrity.
 You have about {minutes} minutes in total."""
 
 WORKER_PROMPT = """You are an expert engineer working on a task in a Linux container with no internet access.
-Your tools act inside it: bash (starts in {workdir}), read_file, read_image, write_file, and edit_file.{mcp}
+Your tools act inside it: bash (starts in {workdir}), search_task_docs, read_file, read_image, check_ifc_clashes, optimize_g1_design, verify_deliverables, write_file, edit_file, plus any available deterministic physics solvers (`dm_*`).{mcp}
 
 {profile_guidance}
 General Discipline:
-- Read the task and engineering plan carefully; verify exact file paths, workdir, and units first.
+- Read the task, Turn-0 intake packet, and engineering plan carefully; use `search_task_docs` for instant cited lookups (`path:Lstart-Lend`) across PDFs/DXFs/CSVs/MDs/JSON/PY.
+- Compute deterministically with code (Python/SciPy, `optimize_g1_design`, and `dm_*` solvers), never by hand.
+- INTERIOR-FEASIBILITY MARGIN RULE: Flag ANY hard constraint (`<= cap` or `>= floor`) with `< 1.0%` safety margin as a `HIGH-RISK BOUNDARY`. Prefer a strictly interior feasible point (`>= 0.5-1.0%` buffer inside hard caps when objective tradeoff is small, e.g. `safety_eps` / `safety_margin`) and sensitivity-check tight boundaries under alternative valid engineering formulations/rounding so rounding never trips `G = 0`.
 - Keep temporary Python optimization/verification scripts in /tmp (never leave helper scripts inside deliverable directories).
-- Write each deliverable at the exact requested path using code for binary/office/CAD formats, then re-open and independently verify every deliverable and constraint.
+- INCREMENTAL DELIVERABLE CHECKPOINTING: Write/sync valid initial deliverable file(s) at the exact target path(s) early (after your first verified calculation milestone) and update them after each verified improvement so work is NEVER stranded in /tmp if time runs short.
+- EXCEL CACHED VALUES: Whenever you generate or edit `.xlsx` files containing formulas, ALWAYS recalculate cached values (e.g. via `soffice --headless --convert-to xlsx` if LibreOffice is available, or verify with `openpyxl.load_workbook(..., data_only=True)`) so graders never read `None` for formula cells.
+- Run `verify_deliverables` before finishing to confirm zero placeholders, zero corrupt archives/workbooks, single-`.docx` parity, and full constraint satisfaction.
 - Ensure no background processes remain running before finishing.
 - You have about {minutes} minutes in total.
 
 When done, answer without calling a tool: list each deliverable path, key quantitative results, and verification evidence."""
 
-VERIFIER_PROMPT = """You are an independent fresh-context verifier checking an engineering deliverable in a Linux container.
+VERIFIER_PROMPT = """You are an independent fresh-context adversarial verifier checking an engineering deliverable in a Linux container.
 You receive ONLY the task instruction, the engineering plan, programmatic pre-checks, and the engineer's deliverable summary.
-Use your read-only tools (bash starts in {workdir}, read_file, read_image) to inspect every deliverable on disk; do NOT create or modify any file.{mcp}
+Use your read-only tools (bash starts in {workdir}, search_task_docs, read_file, read_image, check_ifc_clashes, verify_deliverables) to inspect every deliverable on disk; do NOT create or modify any file.{mcp}
 {profile_guidance}
 Check deterministically via Python/bash:
-1. Every required deliverable exists, is non-empty, and parses cleanly in its native format (zipfile.testzip, json, yaml, csv, ast.parse, pdf/docx/xlsx/dxf/ifc).
-2. Every hard constraint (G=1), physical unit, boundary condition, register/prose rule, and live MCP state requirement holds when recomputed independently.
-3. The summary accurately states deliverable paths and verified numbers.
+1. Every required deliverable exists at its exact path, is non-empty, and parses cleanly in its native format (zipfile.testzip, json, yaml, csv, ast.parse, pdf/docx/xlsx/dxf/ifc).
+2. Excel workbooks have ZERO formula errors (`#REF!`, `#DIV/0!`, `#VALUE!`, `#NAME?`, `#N/A`, `#NUM!`) and populated cached values when opened with `openpyxl(..., data_only=True)`.
+3. TRUE INDEPENDENT RECOMPUTATION (NO WORKER SCRIPT REUSE): NEVER import, execute, or trust the worker's `/tmp/*.py` scripts as proof of correctness! Independently re-read the governing source clauses/tables and recompute every hard constraint (G=1), every tight boundary margin (`< 1.0%` = HIGH-RISK BOUNDARY), every headline objective/cost total, physical unit, and cross-document number consistency from scratch in your own clean inline Python check.
+4. PRIMARY-SOURCE CLAUSE & DELIVERABLE-CONTRACT SPOT-CHECK: Re-open the actual primary governing standard/criteria PDFs/docs via `search_task_docs`/`bash` and audit every deliverable file line-by-line against (a) exact standard-figure/template formatting rules (including how empty/"not applicable" states must be represented) and (b) discrete engineering conventions (pre-issuance vs post-issuance designation/numbering/revision rules, CAD layer naming rules, exception clauses, superseded-doc overrides) directly against primary sources rather than trusting the worker's plan or summary.
+5. Confirm zero placeholders, single-`.docx` parity (newly authored deliverables only; never delete pre-existing input `.docx` files), explicit documentation of negative-record/legal-authorization absences and physical control-bypass consequences on audit/disposition memos, live MCP state parity, and that the summary accurately states deliverable paths and verified numbers.
 If all checks pass, reply with the single word PASS and nothing else. Otherwise reply with a numbered list of specific, reproducible gaps."""
 
 MCP_DIRECT = "\n\nThe task also offers its own tools (functions named <server>__<tool>)."
@@ -303,20 +337,29 @@ def _runtime_model() -> str:
 
 
 def _runtime_effort(model: str) -> str:
+  """Returns model-family-compliant reasoning_effort per PLE `docs/models.md`."""
   override = os.environ.get("REASONING_EFFORT", "").strip()
   if override:
+    if override.lower() in ("none", "off", "disabled", "false"):
+      return ""
     return override
   low = model.lower()
-  if any(
-      m in low
-      for m in ("deepseek", "bonsai", "zeal", "qwen", "llama", "gemma")
-  ):
+  if any(m in low for m in NO_EFFORT_MODELS):
     return ""
-  return "max" if any(m in low for m in MAX_EFFORT_MODELS) else "high"
+  if any(m in low for m in XHIGH_EFFORT_MODELS):
+    return "xhigh"
+  if any(m in low for m in MAX_EFFORT_MODELS):
+    return "max"
+  return "high"
 
 
 def _is_claude(model: str) -> bool:
   return "claude" in model.lower()
+
+
+def _is_gemini_1m(model: str) -> bool:
+  low = model.lower()
+  return any(m in low for m in GEMINI_1M_MODELS)
 
 
 def _is_bonsai_or_qwen(model: str) -> bool:
@@ -329,12 +372,91 @@ def _is_deepseek(model: str) -> bool:
 
 
 def _model_sampling_kwargs(model: str) -> dict[str, Any]:
-  """Returns per-model-family sampling defaults without polluting Vertex/Claude."""
+  """Returns per-model-family sampling defaults without polluting Claude/Gemini."""
+  if _is_claude(model):
+    return {}
   if _is_bonsai_or_qwen(model):
     return {"temperature": 0.2, "presence_penalty": 1.0}
   if _is_deepseek(model):
     return {"temperature": 0.7, "presence_penalty": 0.0}
   return {}
+
+
+def _model_token_profile(model: str) -> tuple[int | None, int, int]:
+  """Returns `(context_window, compact_threshold, output_ceiling)` per model family."""
+  env_compact = int(os.environ.get("COMPACT_AT_TOKENS", "300000"))
+  env_out = int(os.environ.get("MAX_OUTPUT_TOKENS", "65536"))
+  env_ctx = os.environ.get("MAX_CONTEXT_TOKENS", "").strip()
+  low = model.lower()
+  if "zeal" in low:
+    return (
+        int(env_ctx) if env_ctx else 48_000,
+        min(env_compact, 28_000),
+        min(env_out, 8_192),
+    )
+  if _is_bonsai_or_qwen(model):
+    return (
+        int(env_ctx) if env_ctx else 32_768,
+        min(env_compact, 20_000),
+        min(env_out, 6_144),
+    )
+  if _is_deepseek(model):
+    return (
+        int(env_ctx) if env_ctx else 131_072,
+        min(env_compact, 90_000),
+        min(env_out, 8_192),
+    )
+  if _is_claude(model):
+    return (
+        int(env_ctx) if env_ctx else None,
+        min(env_compact, 160_000),
+        min(env_out, 32_000),
+    )
+  if _is_gemini_1m(model):
+    ctx = int(env_ctx) if env_ctx else 1_048_576
+    cap_compact = 350_000 if ("gemini-4-" in low or "gemini-helium" in low) else 250_000
+    return (ctx, min(env_compact, cap_compact), min(env_out, 65_536))
+  return (
+      int(env_ctx) if env_ctx else None,
+      min(env_compact, 150_000),
+      min(env_out, 32_000),
+  )
+
+
+def build_completion_kwargs(
+    *,
+    model: str,
+    messages: list[dict[str, Any]],
+    tools: list[dict[str, Any]],
+    tool_choice: str,
+    sampling: dict[str, Any],
+    effort: dict[str, Any],
+    token_limit_key: str,
+    max_output: int,
+) -> dict[str, Any]:
+  """Builds model-family-compliant Chat Completions request kwargs."""
+  eff_tool_choice = tool_choice
+  eff_sampling = dict(sampling)
+  eff_effort = dict(effort)
+  if _is_claude(model):
+    # Claude Opus 5.5 rejects temperature/top_p/top_k/budget_tokens/forced tool_choice
+    for forbidden in CLAUDE_FORBIDDEN_PARAMS:
+      eff_sampling.pop(forbidden, None)
+    eff_effort.pop("budget_tokens", None)
+    if eff_tool_choice not in ("auto", "none"):
+      eff_tool_choice = "auto"
+  kwargs: dict[str, Any] = {
+      "model": model,
+      "messages": marked(messages, model),
+      "tools": tools,
+      "tool_choice": eff_tool_choice,
+      "stream": True,
+      "stream_options": {"include_usage": True},
+      **eff_sampling,
+      **eff_effort,
+      token_limit_key: max_output,
+  }
+  return kwargs
 
 
 def is_llm_configured() -> bool:
@@ -367,7 +489,7 @@ def create_async_client() -> Any:
       base_url=base_url,
       api_key=api_key,
       max_retries=0,
-      timeout=1800,
+      timeout=3600,
       default_headers=headers or None,
   )
 
@@ -394,28 +516,54 @@ CORE_TOOLS = [
     tool_def(
         "bash",
         "Run a bash command in the task container and return exit code and"
-        " output. Each call starts a fresh shell in workdir.",
+        " output. Each call starts a fresh shell in workdir. Supports timeout_sec up to 600.",
         ["command"],
         command={"type": "string"},
-        timeout_sec={"type": "integer", "description": "Timeout in seconds (default 120)."},
+        timeout_sec={"type": "integer", "description": "Timeout in seconds (default 180, max 600)."},
     ),
-    tool_def("read_file", "Read a text file from the task container.", ["path"], path={"type": "string"}),
+    tool_def(
+        "read_file",
+        "Read a text file from the task container with optional 1-based line paging (offset/limit).",
+        ["path"],
+        path={"type": "string"},
+        offset={"type": "integer", "description": "1-based starting line number (default 1)."},
+        limit={"type": "integer", "description": "Maximum lines to return (0 = full file up to clip limit)."},
+    ),
     tool_def(
         "read_image",
-        "Read an image (.png/.jpg/.webp/.gif) or render PDF pages as images for visual inspection.",
+        "Read an image (.png/.jpg/.webp/.gif) or render PDF pages as images for visual inspection. Supports optional normalized crop='x0,y0,x1,y1' for high-DPI quadrant zoom on dense drawings.",
         ["path"],
         path={"type": "string"},
         pages={"type": "string", "description": "Optional page range for PDFs (e.g. '1-3' or '2')."},
-        dpi={"type": "integer", "description": "Optional render DPI for PDFs (default 150)."},
+        dpi={"type": "integer", "description": "Optional render DPI for PDFs (default 150, up to 300)."},
+        crop={"type": "string", "description": "Optional normalized crop box 'x0,y0,x1,y1' in [0,1] (e.g. '0,0,0.5,0.5' for top-left quadrant)."},
+    ),
+    tool_def(
+        "search_task_docs",
+        "Sub-5ms hybrid BM25 + dense char-trigram search over all indexed workspace files (PDF/DXF/CSV/MD/JSON/YAML/PY/DOCX/XLSX). Returns exact `path:Lstart-Lend` citations and injects top hits into P2 retrieved_specs context.",
+        ["query"],
+        query={"type": "string", "description": "Engineering keywords, code clauses, equipment tags, units, or requirements to search."},
+        top_k={"type": "integer", "description": "Number of cited snippets to return (default 6, max 15)."},
+        file_filter={"type": "string", "description": "Optional substring filter on relative file path (e.g. '.pdf' or 'specs/')."},
     ),
     tool_def(
         "check_ifc_clashes",
-        "Run deterministic IFC4 schema validation (express_rules=True), ALL-PAIRS 3D hard clash detection (>tolerance_mm across all shaped IfcProducts including bg-vs-bg, MEP-vs-bg, cross-service, and same-service tee/elbow overlaps), pipe insulation envelope clash check, and MEP code-compliance audit (headroom >=2600mm, tray-busway >=300mm, sprinkler >=460mm, PDU 1800mm dedicated space).",
+        "Run deterministic IFC4 schema validation (express_rules=True), native BVH triangle-mesh collision detection (allow_touching=False), 0.0mm coplanar face-touch detection, ALL-PAIRS 3D hard clash detection (>tolerance_mm), pipe insulation envelope clash check, and MEP code-compliance audit (clear height >=2600mm including overhead fixtures, stacked-MEP/tray_stack_headroom >=300mm overhead & under-floor, tray-busway >=300mm, sprinkler >=460mm, PDU 1800mm dedicated space).",
         ["ifc_path"],
         ifc_path={"type": "string", "description": "Path to target IFC4 file (e.g. 'output/model.ifc')."},
         background_ifc={"type": "string", "description": "Optional path to separate background/architectural/structural IFC4 file."},
         tolerance_mm={"type": "number", "description": "Hard clash overlap threshold in mm (default 2.0)."},
         insulation_mm={"type": "number", "description": "Radial pipe insulation envelope in mm (default 25.4 for 1-inch CHW pipe insulation)."},
+    ),
+    tool_def(
+        "verify_deliverables",
+        "Run deterministic programmatic deliverable checks inside the task container: ZIP integrity, Excel openpyxl data_only=True cached values & formula errors, IFC schema/Z-scale, DXF entities, single-.docx parity, expected deliverable paths, and zero placeholders/NaN/Inf.",
+        [],
+        expected_paths={
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "Optional list of expected deliverable relative paths to assert exist and are non-empty.",
+        },
     ),
     tool_def(
         "write_file",
@@ -434,8 +582,34 @@ CORE_TOOLS = [
         new_text={"type": "string"},
         replace_all={"type": "boolean"},
     ),
+    tool_def(
+        "optimize_g1_design",
+        "Constrained engineering optimizer targeting PLE score s = 0.4*p + 0.6*G*O'. Supports mode='surrogate' (WorldModelOptimizer neural ensemble / RBF with actions init/observe/propose/status) and mode='analytical' (HiGHS LP/MILP + SLSQP/DE NLP via optimizer.solve_problem).",
+        ["mode"],
+        mode={"type": "string", "enum": ["surrogate", "analytical"], "description": "Optimization backend: 'surrogate' or 'analytical'."},
+        action={"type": "string", "enum": ["init", "observe", "propose", "status"], "description": "Action for mode='surrogate'."},
+        problem_id={"type": "string", "description": "Named optimization session ID (default 'default')."},
+        param_names={"type": "array", "items": {"type": "string"}, "description": "Decision variable names for surrogate init."},
+        bounds={
+            "type": "array",
+            "items": {"type": "array", "items": {"type": "number"}},
+            "description": "List of [lo, hi] numeric bounds for surrogate init.",
+        },
+        sense={"type": "string", "enum": ["min", "max"], "description": "Optimization sense ('min' or 'max')."},
+        o_naive={"type": "number", "description": "Naive baseline objective value for O' normalization."},
+        o_target={"type": "number", "description": "Target/certified bound objective value for O' normalization."},
+        p_score={"type": "number", "description": "Deliverable completeness p in [0, 1] (default 1.0)."},
+        surrogate_backend={"type": "string", "enum": ["neural_ensemble", "rbf", "auto"], "description": "Surrogate backend (default 'auto')."},
+        params={"type": "object", "description": "Evaluated parameter dict {name: value} for action='observe'."},
+        constraints={"type": "object", "description": "Evaluated constraint margins {name: margin} (>=0 means feasible) for action='observe'."},
+        objective={"type": "number", "description": "Evaluated objective scalar for action='observe'."},
+        safety_margin={"type": "number", "description": "Target safety margin for action='propose' (default 0.0)."},
+        exploration={"type": "number", "description": "Exploration weight for action='propose' (default 0.04)."},
+        maxiter={"type": "integer", "description": "DE max iterations for action='propose' (default 45)."},
+        spec={"type": "object", "description": "Problem spec dict (c/objective_expr, A_ub, b_ub, A_eq, b_eq, bounds, integrality, discrete_sets, nonlinear_constraints, certified_bound, O_naive) for mode='analytical'."},
+    ),
 ]
-READ_ONLY_TOOLS = CORE_TOOLS[:4]
+READ_ONLY_TOOLS = CORE_TOOLS[:6]
 MCP_DISCOVERY_TOOLS = [
     tool_def(
         "mcp_find",
@@ -451,6 +625,29 @@ MCP_DISCOVERY_TOOLS = [
         arguments={"type": "object"},
     ),
 ]
+
+
+def _load_dm_solver_module() -> Any | None:
+  """Lazily imports offline DarkMatter deterministic physics solvers if installed."""
+  try:
+    return _lazy_mod("solvers.dm_solvers")
+  except Exception:  # pylint: disable=broad-exception-caught
+    return None
+
+
+def _load_dm_solver_tools() -> list[dict[str, Any]]:
+  """Returns OpenAI function-tool schemas for DarkMatter physics solvers if ready."""
+  mod = _load_dm_solver_module()
+  if mod is None:
+    return []
+  getter = getattr(mod, "get_dm_tool_schemas", None)
+  if callable(getter):
+    with contextlib.suppress(Exception):
+      schemas = getter()
+      if isinstance(schemas, list):
+        return schemas
+  schemas = getattr(mod, "DM_TOOL_SCHEMAS", None)
+  return list(schemas) if isinstance(schemas, list) else []
 
 
 def clip(text: str, limit: int = TOOL_RESULT_CHARS) -> str:
@@ -624,6 +821,13 @@ def marked(messages: list[dict[str, Any]], model: str = "") -> list[dict[str, An
               "cache_control": {"type": "ephemeral"},
           }],
       }
+    elif isinstance(content, list) and content:
+      blocks = [dict(b) if isinstance(b, dict) else b for b in content]
+      if isinstance(blocks[-1], dict):
+        blocks[-1]["cache_control"] = {"type": "ephemeral"}
+        out[i] = {**m, "content": blocks}
+      else:
+        out[i] = {**m, "cache_control": {"type": "ephemeral"}}
     else:
       out[i] = {**m, "cache_control": {"type": "ephemeral"}}
   return out
@@ -989,45 +1193,55 @@ class RoleAgent:
   def __init__(
       self,
       session: taskbridge.Session,
-      client: openai.AsyncOpenAI,
+      client: Any,
       model: str,
       *,
       read_only: bool = False,
       mcp: dict[str, tuple[MCPServer, dict[str, Any]]] | None = None,
       mcp_tools: list[dict[str, Any]] | None = None,
       mcp_prompt: str = "",
+      doc_index: Any | None = None,
+      task_profile: str = "design_package_zip",
+      expected_deliverables: Sequence[str] = (),
+      initial_docx_paths: Sequence[str] = (),
+      dm_tools: Sequence[dict[str, Any]] | None = None,
   ):
     self.session = session
     self.client = client
     self.model = model
     self.read_only = read_only
+    self.task_profile = task_profile
+    self.expected_deliverables = [str(p) for p in expected_deliverables if p]
+    self.initial_docx_paths = [str(p) for p in initial_docx_paths if p]
     base_tools = list(READ_ONLY_TOOLS if read_only else CORE_TOOLS)
-    self.tools = base_tools + list(mcp_tools or [])
+    resolved_dm_tools = (
+        list(dm_tools)
+        if dm_tools is not None
+        else ([] if read_only else _load_dm_solver_tools())
+    )
+    self._dm_tool_names: set[str] = {
+        str((t.get("function") or t).get("name") or "")
+        for t in resolved_dm_tools
+        if isinstance(t, dict)
+    }
+    self.tools = base_tools + resolved_dm_tools + list(mcp_tools or [])
     self.mcp = dict(mcp or {})
     self.mcp_prompt = mcp_prompt
     self.messages: list[dict[str, Any]] = []
     self.prompt_tokens = 0
     self.calls_made = 0
     self.writes_made = 0
+    self.workspace_writes_made = 0
     self.deliverable_checked = False
-    env_compact = int(os.environ.get("COMPACT_AT_TOKENS", "150000"))
-    env_out = int(os.environ.get("MAX_OUTPUT_TOKENS", "32000"))
-    if "zeal" in model.lower():
-      self.context_window = int(os.environ.get("MAX_CONTEXT_TOKENS", "48000"))
-      self.compact_threshold = min(env_compact, 28_000)
-      self.output_ceiling = min(env_out, 8_192)
-    elif _is_bonsai_or_qwen(model):
-      self.context_window = int(os.environ.get("MAX_CONTEXT_TOKENS", "32768"))
-      self.compact_threshold = min(env_compact, 20_000)
-      self.output_ceiling = min(env_out, 6_144)
-    elif _is_deepseek(model):
-      self.context_window = int(os.environ.get("MAX_CONTEXT_TOKENS", "131072"))
-      self.compact_threshold = min(env_compact, 90_000)
-      self.output_ceiling = min(env_out, 8_192)
-    else:
-      self.context_window = None
-      self.compact_threshold = env_compact
-      self.output_ceiling = env_out
+    self._checkpoint_milestones_sent: set[int] = set()
+    self._world_optimizers: dict[str, Any] = {}
+
+    # Model-family token & reasoning configuration
+    (
+        self.context_window,
+        self.compact_threshold,
+        self.output_ceiling,
+    ) = _model_token_profile(model)
     self.max_output = self.output_ceiling
     self.token_limit = "max_completion_tokens"
     effort = _runtime_effort(model)
@@ -1036,25 +1250,224 @@ class RoleAgent:
     self.responses = model.lower().startswith(RESPONSES_MODELS)
     self.finish_margin = FINISH_MARGIN_SEC
 
+    # AitherOS PELE stack subsystems (P2 Context Budget, Doc Index, Deliverable Guard)
+    pa = _lazy_mod("pele_aither")
+    self.doc_index = doc_index if doc_index is not None else pa.TaskDocIndex()
+    self.p2_context = pa.RevolvingDoorContextPipeline(
+        pa.ContextBudgetConfig(total_budget=max(24_000, self.compact_threshold))
+    )
+    self.tool_validator = pa.ToolCallValidator(self.tools)
+    for mcp_name, (_, mcp_schema) in self.mcp.items():
+      with contextlib.suppress(ValueError):
+        self.tool_validator.register_tool({
+            "type": "function",
+            "function": {
+                "name": mcp_name,
+                "parameters": mcp_schema.get("inputSchema")
+                or {"type": "object", "properties": {}},
+            },
+        })
+    self.stall_breaker = pa.LoopStallBreaker(
+        max_identical_calls=3,
+        max_consecutive_errors=4,
+    )
+
+  def set_pinned_context(
+      self,
+      *,
+      system_rules: str | None = None,
+      hard_constraints: Sequence[str] = (),
+      deliverable_checklist: Sequence[str] = (),
+  ) -> None:
+    """Pins rules, hard constraints, and deliverable checklist into P2 context."""
+    if system_rules is not None:
+      self.p2_context.set_pinned("system_rules", system_rules)
+    if hard_constraints:
+      self.p2_context.set_pinned(
+          "hard_constraints",
+          "\n".join(f"- {c}" for c in hard_constraints if str(c).strip()),
+      )
+    if deliverable_checklist:
+      self.p2_context.set_pinned(
+          "deliverable_checklist",
+          "\n".join(f"- {d}" for d in deliverable_checklist if str(d).strip()),
+      )
+    if self.messages and self.messages[0].get("role") == "system":
+      self.messages[0]["content"] = self._pinned_system_prompt()
+
+  def _pinned_system_prompt(self) -> str:
+    """Compiles the pinned P2 streams into the immutable system prompt block."""
+    sections: list[str] = []
+    rules = "\n\n".join(
+        str(e.content) for e in self.p2_context.entries("system_rules") if e.content
+    )
+    if rules:
+      sections.append(rules)
+    cons = "\n".join(
+        str(e.content)
+        for e in self.p2_context.entries("hard_constraints")
+        if e.content
+    )
+    if cons:
+      sections.append(f"## Hard Constraints (G=1 Pinned — Never Evicted)\n{cons}")
+    chk = "\n".join(
+        str(e.content)
+        for e in self.p2_context.entries("deliverable_checklist")
+        if e.content
+    )
+    if chk:
+      sections.append(f"## Deliverable Checklist (Pinned — Never Evicted)\n{chk}")
+    return "\n\n".join(sections)
+
+  def _p2_state_snapshot(self) -> str:
+    """Formats live P2 world_model_state and retrieved_specs for compaction survival."""
+    parts: list[str] = []
+    wm = "\n".join(
+        str(e.content)
+        for e in self.p2_context.entries("world_model_state")[-2:]
+        if e.content
+    )
+    if wm:
+      parts.append(f"### World-Model Optimization State\n{wm}")
+    specs = "\n\n".join(
+        str(e.content)
+        for e in self.p2_context.entries("retrieved_specs")[-3:]
+        if e.content
+    )
+    if specs:
+      parts.append(f"### Key Retrieved Spec Citations\n{specs[:4000]}")
+    return "\n\n".join(parts)
+
   def init_messages(
       self,
       system_template: str,
       user_prompt: str,
       profile_guidance: str = "",
+      *,
+      hard_constraints: Sequence[str] = (),
+      deliverable_checklist: Sequence[str] = (),
   ) -> None:
     left = self.session.time_left()
+    sys_rules = system_template.format(
+        workdir=self.session.workdir,
+        mcp=self.mcp_prompt,
+        minutes=int(left / 60) if left else "unlimited",
+        profile_guidance=profile_guidance,
+    )
+    self.p2_context.set_pinned("system_rules", sys_rules)
+    if hard_constraints:
+      self.p2_context.set_pinned(
+          "hard_constraints",
+          "\n".join(f"- {c}" for c in hard_constraints if str(c).strip()),
+      )
+    if deliverable_checklist:
+      self.p2_context.set_pinned(
+          "deliverable_checklist",
+          "\n".join(f"- {d}" for d in deliverable_checklist if str(d).strip()),
+      )
     self.messages = [
-        {
-            "role": "system",
-            "content": system_template.format(
-                workdir=self.session.workdir,
-                mcp=self.mcp_prompt,
-                minutes=int(left / 60) if left else "unlimited",
-                profile_guidance=profile_guidance,
-            ),
-        },
+        {"role": "system", "content": self._pinned_system_prompt()},
         {"role": "user", "content": user_prompt},
     ]
+
+  @staticmethod
+  def _is_workspace_write(cname: str, args: Any) -> bool:
+    """Returns True when a tool call writes into the workspace (not solely /tmp)."""
+    if not isinstance(args, dict):
+      return False
+    if cname in ("write_file", "edit_file"):
+      target = str(args.get("path") or "").strip()
+      return bool(target) and not target.startswith("/tmp/")
+    if cname == "bash":
+      cmd = str(args.get("command") or "")
+      write_toks = (
+          ">",
+          "open(",
+          "write_text",
+          "write_bytes",
+          "to_excel",
+          "to_csv",
+          "save(",
+          "cp ",
+          "mv ",
+          "tee ",
+          "ZipFile(",
+          "soffice",
+      )
+      if not any(tok in cmd for tok in write_toks):
+        return False
+      # Exclude commands that obviously write ONLY inside /tmp
+      if (
+          ("/tmp/" in cmd)
+          and not any(
+              ws_tok in cmd
+              for ws_tok in (
+                  "output/",
+                  "files/",
+                  "/filesystem/",
+                  "submission.zip",
+                  "FINAL_MESSAGE.md",
+                  ".docx",
+                  ".xlsx",
+                  ".pdf",
+                  ".ifc",
+                  ".dxf",
+                  RoleAgent.session_workdir_hint(cmd),
+              )
+              if ws_tok
+          )
+      ):
+        return False
+      return True
+    return False
+
+  @staticmethod
+  def session_workdir_hint(cmd: str) -> str:
+    if "/filesystem/" in cmd:
+      return "/filesystem/"
+    if "/app/" in cmd:
+      return "/app/"
+    return ""
+
+  def _target_path_hint(self) -> str:
+    """Formats the exact expected deliverable target paths (never hardcoding output/)."""
+    if self.expected_deliverables:
+      return ", ".join(self.expected_deliverables[:6])
+    return "the exact required workspace deliverable target path(s) (not /tmp)"
+
+  async def _checkpoint_deliverable_status(self) -> str:
+    """Lightweight check of non-empty files in output/, /filesystem, and expected paths."""
+    paths = list(self.expected_deliverables)
+    script = (
+        "import json, pathlib\n"
+        f"expected = {paths!r}\n"
+        "root = pathlib.Path('.').resolve()\n"
+        "found = []\n"
+        "out_dir = root / 'output'\n"
+        "if out_dir.is_dir():\n"
+        "  for p in sorted(out_dir.rglob('*')):\n"
+        "    if p.is_file() and p.stat().st_size > 0:\n"
+        "      found.append(f'{p.relative_to(root).as_posix()} ({p.stat().st_size} B)')\n"
+        "for rel in expected:\n"
+        "  p = pathlib.Path(rel) if rel.startswith('/') else (root / rel)\n"
+        "  if p.is_file() and p.stat().st_size > 0:\n"
+        "    tag = f'{rel} ({p.stat().st_size} B)'\n"
+        "    if tag not in found: found.append(tag)\n"
+        "print(json.dumps({'found': found[:20]}))\n"
+    )
+    try:
+      res = await self.session.exec(
+          f"python3 -c {shlex.quote(script)}", timeout_sec=15
+      )
+      for line in reversed((res.get("output") or "").splitlines()):
+        s = line.strip()
+        if s.startswith("{") and s.endswith("}"):
+          items = json.loads(s).get("found") or []
+          if items:
+            return "Verified deliverables on disk: " + ", ".join(items)
+    except Exception:  # pylint: disable=broad-exception-caught
+      pass
+    return ""
 
   async def run(
       self,
@@ -1063,26 +1476,51 @@ class RoleAgent:
       final: bool = False,
   ) -> str:
     """Runs the tool-calling loop until completion or `until` seconds left."""
-    left = self.session.time_left()
+    left_start = self.session.time_left()
+    step_budget_sec = (
+        max(60.0, left_start - until) if left_start is not None else None
+    )
     self.finish_margin = (
         FINISH_MARGIN_SEC
-        if left is None
-        else min(FINISH_MARGIN_SEC, max(left, 0.0) / 4.0)
+        if left_start is None
+        else min(FINISH_MARGIN_SEC, max(left_start, 0.0) / 4.0)
     )
     nudges, head, turns = 0, "", 0
-    max_turns = max(10, int(os.environ.get("PELE_MAX_TURNS", "90")))
+    max_turns = max(10, int(os.environ.get("PELE_MAX_TURNS", "450")))
+    finalize_grace_granted = False
     while True:
       turns += 1
       if turns > max_turns:
-        return await self.finish(f"Reached turn cap ({max_turns} turns) for this step.")
+        if final and self.workspace_writes_made == 0 and not finalize_grace_granted:
+          finalize_grace_granted = True
+          max_turns += 5
+          self.messages.append({
+              "role": "user",
+              "content": (
+                  "FINALIZATION GRACE WINDOW (5 turns): Turn cap reached with no "
+                  "workspace deliverables written yet. Immediately write/package all "
+                  f"verified deliverables from /tmp or memory to {self._target_path_hint()} "
+                  "and verify non-zero file sizes NOW."
+              ),
+          })
+        else:
+          return await self.finish(
+              f"Reached turn cap ({max_turns} turns) for this step.",
+              final=final,
+          )
       left = self.session.time_left()
       if left is not None and left <= until:
-        return await self.finish("Time is up for this step.")
+        return await self.finish("Time is up for this step.", final=final)
       reserve = max(until, self.finish_margin if until == 0 else until)
       try:
         reply = await self.complete(reserve=reserve, head=head)
       except (OutOfTime, CutOff):
-        return await self.finish("Time is almost up for this step.")
+        left_now = self.session.time_left()
+        return await self.finish(
+            "Time is almost up for this step.",
+            final=final,
+            allow_flush=(left_now is None or left_now >= 20.0),
+        )
       arguments = [parse_arguments(call) for call in reply.calls.values()]
       if reply.text or reply.calls:
         self.messages.append(reply.message())
@@ -1116,7 +1554,7 @@ class RoleAgent:
         if (visible(reply.text) and self.calls_made > 0) or nudges >= 2:
           if (
               final
-              and self.writes_made == 0
+              and self.workspace_writes_made == 0
               and not self.deliverable_checked
               and turns < max_turns
           ):
@@ -1124,12 +1562,12 @@ class RoleAgent:
             self.messages.append({
                 "role": "user",
                 "content": (
-                    "DELIVERABLE FILE GATE: No deliverable file write was detected "
-                    "in the workspace yet. Many task graders ignore final_message.md "
-                    "and score 0.0 unless the requested output file(s) (.docx, .xlsx, "
-                    ".pdf, .md, .ifc, .dxf, .json, .csv, etc.) are written directly "
-                    "into the workspace. Write and verify your required deliverable "
-                    "file(s) on disk now, then return your final summary."
+                    "DELIVERABLE FILE GATE: No workspace deliverable file write "
+                    "was detected yet (scripts in /tmp do not count as deliverables). "
+                    "Write and verify your required deliverable file(s) (.docx, .xlsx, "
+                    ".pdf, .md, .ifc, .dxf, .json, .csv, submission.zip, etc.) directly "
+                    "into the target workspace path now, run `verify_deliverables`, "
+                    "then return your final summary."
                 ),
             })
             continue
@@ -1138,7 +1576,7 @@ class RoleAgent:
         self.messages.append({
             "role": "user",
             "content": (
-                "Inspect the workspace with bash/read_file/mcp tools before answering."
+                "Inspect the workspace with search_task_docs/bash/read_file/mcp tools before answering."
                 if self.calls_made == 0
                 else "Continue and return your complete answer."
             ),
@@ -1146,6 +1584,8 @@ class RoleAgent:
         continue
       nudges, head = 0, ""
       self.calls_made += len(reply.calls)
+      stall_notes: list[str] = []
+      did_workspace_write = False
       for call, args in zip(reply.calls.values(), arguments):
         cname = str(call.get("name") or "")
         if cname in ("write_file", "edit_file") or (
@@ -1157,6 +1597,9 @@ class RoleAgent:
             )
         ):
           self.writes_made += 1
+        if self._is_workspace_write(cname, args):
+          self.workspace_writes_made += 1
+          did_workspace_write = True
         result = (
             await self.run_tool(call["name"], args)
             if isinstance(args, dict)
@@ -1165,26 +1608,80 @@ class RoleAgent:
         self.messages.append(
             {"role": "tool", "tool_call_id": call["id"], "content": result}
         )
+        # Track tool history in P2 & run A-B-A-B / repeated-call stall breaker
+        self.p2_context.add_message(
+            {"role": "tool", "tool_call_id": call["id"], "content": str(result)[:2000]},
+            stream="tool_history",
+        )
+        stall = self.stall_breaker.record(
+            cname, args if isinstance(args, dict) else {"raw": str(args)}, result
+        )
+        if stall.stalled:
+          await self.session.log(f"stall_breaker: {stall.reason}")
+          stall_notes.append(f"\n[STALL BREAKER: {stall.intervention_prompt}]")
+      for note in stall_notes[:2]:
+        _append_content_note(self.messages[-1], note)
+
+      # Incremental Deliverable Checkpointing for Worker (`final=True`)
+      if final and did_workspace_write and turns % 6 == 0:
+        ckpt = await self._checkpoint_deliverable_status()
+        if ckpt:
+          await self.session.log(f"checkpoint: {ckpt}")
+          if not self.session.final_message:
+            self.session.final_message = ckpt
+      target_hint = self._target_path_hint()
+      if final and step_budget_sec is not None and left is not None:
+        elapsed_frac = 1.0 - max(0.0, left - until) / max(step_budget_sec, 1.0)
+        for pct in (25, 40, 50, 75):
+          if elapsed_frac * 100.0 >= pct and pct not in self._checkpoint_milestones_sent:
+            self._checkpoint_milestones_sent.add(pct)
+            if self.workspace_writes_made == 0:
+              if pct == 40:
+                _append_content_note(
+                    self.messages[-1],
+                    f"\n[SYNTHESIS PIVOT — 40% TIME ELAPSED WITH ZERO TARGET DELIVERABLES WRITTEN: "
+                    f"Lock gathered evidence into a verification script and write a valid initial "
+                    f"baseline deliverable to {target_hint} NOW, then iterate in place.]",
+                )
+              else:
+                _append_content_note(
+                    self.messages[-1],
+                    f"\n[CHECKPOINT {pct}% TIME ELAPSED — NO TARGET DELIVERABLES WRITTEN YET: "
+                    f"Write/sync a valid baseline deliverable to {target_hint} NOW "
+                    "(never keep finished calculations solely in /tmp), then refine iteratively.]",
+                )
+            else:
+              ckpt = await self._checkpoint_deliverable_status()
+              if ckpt:
+                await self.session.log(f"checkpoint_{pct}pct: {ckpt}")
+                self.session.final_message = self.session.final_message or ckpt
+      if final and turns in (20, 40) and self.workspace_writes_made == 0:
+        _append_content_note(
+            self.messages[-1],
+            f"\n[CHECKPOINT TURN {turns} — SYNC DELIVERABLES: "
+            f"No target deliverable write detected yet. Write your verified "
+            f"milestone deliverables to {target_hint} now and iterate in place.]",
+        )
+
       left = self.session.time_left()
       turns_left = max_turns - turns
       if turns_left == 15:
         _append_content_note(
             self.messages[-1],
-            "\n[TURN BUDGET: 15 turns left in this step. Finish exploration and begin "
-            "writing/packaging all required deliverables directly into output/ (never leave final work only in /tmp).]",
+            f"\n[TURN BUDGET: 15 turns left in this step. Finish exploration and begin "
+            f"writing/packaging all required deliverables to {target_hint} (never leave final work only in /tmp).]",
         )
       elif turns_left == 8:
         _append_content_note(
             self.messages[-1],
-            "\n[URGENT — 8 TURNS LEFT: Write/package all required deliverable files "
-            "(output/submission.zip, output/solution.py, output/model.ifc, .docx/.xlsx/.pdf, etc.) "
-            "into output/ NOW and verify with ls -la output/.]",
+            f"\n[URGENT — 8 TURNS LEFT: Write/package all required deliverable files "
+            f"to {target_hint} NOW and verify with verify_deliverables.]",
         )
       elif turns_left == 3:
         _append_content_note(
             self.messages[-1],
-            "\n[CRITICAL — 3 TURNS LEFT BEFORE TOOL CALLS ARE DISABLED: Immediately copy/serialize "
-            "every verified artifact from /tmp or memory into output/ and verify non-zero file sizes on disk NOW!]",
+            f"\n[CRITICAL — 3 TURNS LEFT BEFORE STEP FINISH: Immediately copy/serialize "
+            f"every verified artifact from /tmp or memory to {target_hint} and verify non-zero file sizes on disk NOW!]",
         )
       if left is not None:
         step_left = left - until
@@ -1192,14 +1689,14 @@ class RoleAgent:
           _append_content_note(
               self.messages[-1],
               f"\n[CRITICAL — ONLY {int(max(step_left, 0))}s LEFT BEFORE WALL-CLOCK CUTOFF: "
-              "Immediately copy/serialize EVERY final deliverable file into output/ (and FINAL_MESSAGE.md if required) "
+              f"Immediately copy/serialize EVERY final deliverable file to {target_hint} "
               "and verify non-zero file sizes on disk NOW — do not start new explorations!]",
           )
         elif step_left <= 600:
           _append_content_note(
               self.messages[-1],
               f"\n[URGENT — {int(step_left // 60)} MINUTES LEFT IN THIS STEP: "
-              "Stop exploring and package/write all required deliverables into output/ NOW.]",
+              f"Stop exploring and package/write all required deliverables to {target_hint} NOW.]",
           )
         else:
           _append_content_note(
@@ -1208,7 +1705,76 @@ class RoleAgent:
       if self.prompt_tokens > self.compact_at():
         await self.compact()
 
-  async def finish(self, why: str) -> str:
+  async def finish(
+      self,
+      why: str,
+      *,
+      final: bool = False,
+      allow_flush: bool = True,
+  ) -> str:
+    """Two-phase finish: bounded 2-turn tool-enabled flush (full self.tools) then summary."""
+    oa = _lazy_mod("openai")
+    left = self.session.time_left()
+    reserve = (
+        0.0
+        if left is None
+        else max(0.0, left - max(5.0, taskbridge.time_share(left, 30) or 5.0))
+    )
+
+    # Phase 1: Bounded 2-turn tool-enabled Pre-Finish Flush Window for Workers.
+    # CRITICAL API COMPLIANCE: Keep full `self.tools` with `tool_choice="auto"`
+    # (never strip tool schemas already referenced in `self.messages` -> prevents HTTP 400).
+    if (
+        final
+        and not self.read_only
+        and allow_flush
+        and (left is None or left > max(reserve + 25.0, 35.0))
+    ):
+      target_hint = self._target_path_hint()
+      self.messages.append({
+          "role": "user",
+          "content": (
+              f"EMERGENCY DELIVERABLE FLUSH WINDOW ({why}): Step budget exhausted. "
+              "Do NOT explore or start new solves. Use only write/copy/verification tools "
+              f"to immediately copy/convert/write any verified deliverables from /tmp or "
+              f"memory to {target_hint}, run `soffice --headless --convert-to xlsx` on "
+              "modified formula workbooks if needed, run `verify_deliverables`, and stop."
+          ),
+      })
+      for _ in range(2):
+        left_f = self.session.time_left()
+        if left_f is not None and left_f <= max(reserve + 15.0, 20.0):
+          break
+        flush_reserve = 0.0 if left_f is None else max(15.0, reserve)
+        try:
+          reply = await self.complete(
+              tool_choice="auto", reserve=flush_reserve, head=""
+          )
+        except (CutOff, oa.OpenAIError, OutOfTime):
+          break
+        arguments = [parse_arguments(call) for call in reply.calls.values()]
+        if reply.text or reply.calls:
+          self.messages.append(reply.message())
+        text = visible(reply.text)
+        if text:
+          self.session.final_message = text
+        if not reply.calls:
+          return text or self.session.final_message
+        for call, args in zip(reply.calls.values(), arguments):
+          cname = str(call.get("name") or "")
+          if self._is_workspace_write(cname, args):
+            self.workspace_writes_made += 1
+            self.writes_made += 1
+          result = (
+              await self.run_tool(cname, args)
+              if isinstance(args, dict)
+              else args
+          )
+          self.messages.append(
+              {"role": "tool", "tool_call_id": call["id"], "content": result}
+          )
+
+    # Phase 2: Text-only final summary (`tool_choice="none"`)
     self.messages.append({
         "role": "user",
         "content": (
@@ -1221,7 +1787,6 @@ class RoleAgent:
         if left is None
         else max(0.0, left - max(5.0, taskbridge.time_share(left, 30) or 5.0))
     )
-    oa = _lazy_mod("openai")
     try:
       reply = await self.complete(tool_choice="none", reserve=reserve, head="")
       text = visible(reply.text)
@@ -1306,8 +1871,14 @@ class RoleAgent:
     return True
 
   def drop_effort(self, error: str) -> bool:
-    if not self.effort or not re.search(r"reasoning[._]effort", error):
+    if not self.effort or not re.search(
+        r"reasoning[._]effort|xhigh|thinking.?level", error, re.I
+    ):
       return False
+    cur = str(self.effort.get("reasoning_effort") or "").lower()
+    if cur in ("xhigh", "max"):
+      self.effort = {"reasoning_effort": "high"}
+      return True
     self.effort = {}
     return True
 
@@ -1392,17 +1963,17 @@ class RoleAgent:
       if self.responses:
         await self.respond(reply, messages, tool_choice)
         return
-      stream = await self.client.chat.completions.create(
+      req_kwargs = build_completion_kwargs(
           model=self.model,
-          messages=marked(messages, self.model),
+          messages=messages,
           tools=self.tools,
           tool_choice=tool_choice,
-          stream=True,
-          stream_options={"include_usage": True},
-          **self.sampling,
-          **self.effort,
-          **{self.token_limit: self.max_output},
+          sampling=self.sampling,
+          effort=self.effort,
+          token_limit_key=self.token_limit,
+          max_output=self.max_output,
       )
+      stream = await self.client.chat.completions.create(**req_kwargs)
       async for chunk in stream:
         reply.usage = chunk.usage or reply.usage
         if not chunk.choices:
@@ -1529,6 +2100,12 @@ class RoleAgent:
     return [m for m in self.messages[last:] if m["role"] == "tool"]
 
   async def compact(self, force: bool = False) -> bool:
+    # Enforce P2 budgets (pinned system_rules, hard_constraints, deliverable_checklist
+    # are NEVER evicted) and refresh the pinned system prompt block at index 0.
+    self.p2_context.enforce_budgets()
+    if self.messages and self.messages[0].get("role") == "system":
+      self.messages[0]["content"] = self._pinned_system_prompt()
+
     unread = {id(m) for m in self.unread()}
     results = [
         (n, m) for n, m in enumerate(self.messages) if m["role"] == "tool"
@@ -1570,11 +2147,18 @@ class RoleAgent:
     text = visible(notes.text)
     if notes.finish is None or not text:
       return bool(cuts)
+    p2_snap = self._p2_state_snapshot()
+    notes_content = "Notes on earlier turns:\n" + text
+    if p2_snap:
+      notes_content += "\n\n" + p2_snap
+    # Re-pin system prompt (index 0) so constraints & deliverables survive compaction
+    if self.messages and self.messages[0].get("role") == "system":
+      self.messages[0]["content"] = self._pinned_system_prompt()
     self.messages = (
         self.messages[:2]
         + [{
             "role": "user",
-            "content": "Notes on earlier turns:\n" + text,
+            "content": notes_content,
         }]
         + self.messages[cut:]
     )
@@ -1601,37 +2185,126 @@ class RoleAgent:
     self.prompt_tokens = self.estimate_prompt_tokens()
     return True
 
+  @staticmethod
+  def _auto_wrap_mcp_args(
+      schema: dict[str, Any], args: dict[str, Any]
+  ) -> dict[str, Any]:
+    """Auto-wraps flat kwargs into single-key Pydantic/FastMCP wrapper (`request`/`input`)."""
+    if not isinstance(schema, dict) or not isinstance(args, dict):
+      return args
+    req = list(schema.get("required") or [])
+    props = dict(schema.get("properties") or {})
+    if len(req) == 1 and req[0] in ("request", "input", "params", "payload"):
+      key = req[0]
+      prop = props.get(key) or {}
+      is_obj = (
+          prop.get("type") == "object"
+          or "$ref" in prop
+          or "anyOf" in prop
+          or "properties" in prop
+      )
+      if is_obj and key not in args:
+        return {key: args}
+    return args
+
+  async def _spill_or_clip(
+      self,
+      result: str | list[dict[str, Any]],
+      label: str = "tool",
+      limit: int = TOOL_RESULT_CHARS,
+  ) -> str | list[dict[str, Any]]:
+    """Spills oversized string outputs to /tmp inside the container so lists aren't lost."""
+    if not isinstance(result, str) or len(result) <= limit:
+      return _clip_tool_result(result, limit)
+    self._spill_seq = getattr(self, "_spill_seq", 0) + 1
+    safe_label = re.sub(r"[^A-Za-z0-9_-]", "_", label)[:32] or "tool"
+    spill_path = f"/tmp/pele_tool_out_{safe_label}_{self._spill_seq}.txt"
+    saved = False
+    if hasattr(self.session, "write_file"):
+      with contextlib.suppress(Exception):
+        await self.session.write_file(spill_path, result)
+        saved = True
+    head = limit * 2 // 3
+    tail = max(1000, limit - head - 400)
+    note = (
+        f"\n[... {len(result) - head - tail} chars omitted; FULL OUTPUT ({len(result)} chars) "
+        f"saved at {spill_path} — inspect with read_file(path={spill_path!r}, offset=..., limit=...) or bash ...]\n"
+        if saved
+        else f"\n[... {len(result) - head - tail} characters cut ...]\n"
+    )
+    return f"{result[:head]}{note}{result[-tail:]}"
+
   async def run_tool(
       self, name: str, args: dict[str, Any]
   ) -> str | list[dict[str, Any]]:
     await self.session.log(f"{name} {json.dumps(args)[:400]}")
     try:
       if name == "mcp_call":
-        name = str(args.get("tool", ""))
+        target_tool = str(args.get("tool", ""))
         raw_args = args.get("arguments") or {}
         args = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
+        if not isinstance(args, dict):
+          return "error: mcp_call arguments must be a JSON object"
+        name = target_tool
         if name not in self.mcp:
           return f"error: no tool named {name!r}; use mcp_find"
+
+      # Auto-wrap flat kwargs for FastMCP/Pydantic `request`/`input` wrapper tools
+      if name in self.mcp:
+        _, mcp_tool_meta = self.mcp[name]
+        args = self._auto_wrap_mcp_args(
+            mcp_tool_meta.get("inputSchema") or {}, args
+        )
+
+      # Strict pre-execution JSON Schema + NaN/Inf validation via deliverable_guard
+      if name in self.tool_validator._schemas:  # pylint: disable=protected-access
+        schema_req = set(self.tool_validator._schemas[name].get("required") or [])  # pylint: disable=protected-access
+        cleaned_args = {
+            k: v for k, v in args.items() if v is not None or k in schema_req
+        }
+        vres = self.tool_validator.validate(name, cleaned_args)
+        if not vres.ok or vres.normalized_args is None:
+          return "error: tool validation failed: " + "; ".join(vres.errors)
+        args = vres.normalized_args
+
       if name in self.mcp:
         server, t = self.mcp[name]
-        return _clip_tool_result(await server.call(t["name"], args))
+        out = await server.call(t["name"], args)
+        # Fallback retry once if server reports missing wrapper key (`request`/`input`)
+        if isinstance(out, str) and out.startswith("error:"):
+          m_wrap = re.search(
+              r"\b(request|input|params|payload)\b[^.\n]{0,60}(?:missing required|field required)",
+              out,
+              re.I,
+          )
+          if m_wrap and m_wrap.group(1):
+            wrap_key = m_wrap.group(1).lower()
+            if wrap_key not in args:
+              out = await server.call(t["name"], {wrap_key: args})
+        return await self._spill_or_clip(out, label=name)
       if name == "mcp_find":
         return self.find_mcp(str(args.get("query", "")))
-      if self.read_only and name in ("write_file", "edit_file"):
+      if self.read_only and name in ("write_file", "edit_file", "optimize_g1_design"):
         return f"error: {name} is disabled in read-only role"
+      if name in self._dm_tool_names:
+        return _clip_tool_result(await self.run_dm_solver_tool(name, args))
       handler = {
           "bash": self.bash,
           "read_file": self.read_file,
           "read_image": self.read_image,
+          "search_task_docs": self.search_task_docs,
           "check_ifc_clashes": self.check_ifc_clashes,
+          "verify_deliverables": self.verify_deliverables,
           "write_file": self.write_file,
           "edit_file": self.edit_file,
+          "optimize_g1_design": self.optimize_g1_design,
       }.get(name)
-      return (
-          _clip_tool_result(await handler(**args))
-          if handler
-          else f"error: there is no tool named {name}"
-      )
+      if not handler:
+        return f"error: there is no tool named {name}"
+      res = await handler(**args)
+      if name in ("bash", "read_file"):
+        return await self._spill_or_clip(res, label=name)
+      return _clip_tool_result(res)
     except taskbridge.TaskError as exc:
       return f"error: {exc}"
     except (
@@ -1642,6 +2315,211 @@ class RoleAgent:
         RuntimeError,
     ) as exc:
       return f"error: {type(exc).__name__}: {exc}"
+
+  async def search_task_docs(
+      self, query: str, top_k: int = 6, file_filter: str = ""
+  ) -> str:
+    """Searches the Turn-0 hybrid BM25 + dense char-trigram workspace doc index."""
+    k = max(1, min(15, int(top_k or 6)))
+    hits = self.doc_index.query(
+        str(query), top_k=k, file_filter=(str(file_filter).strip() or None)
+    )
+    if not hits:
+      return (
+          f"No indexed workspace document matches {query!r} "
+          f"(indexed_chunks={len(self.doc_index.chunks)}). "
+          "Use bash/read_file/read_image if target file is binary or newly created."
+      )
+    formatted_lines = [
+        f"[{h.citation}] (score={h.score:.3f}, bm25={h.bm25_score:.2f}, dense={h.dense_score:.2f})\n{h.snippet}"
+        for h in hits
+    ]
+    self.p2_context.add(
+        "retrieved_specs",
+        "\n".join(f"[{h.citation}] {h.snippet[:260]}" for h in hits[:3]),
+        priority=float(hits[0].score),
+    )
+    return "\n\n---\n\n".join(formatted_lines)
+
+  async def verify_deliverables(
+      self, expected_paths: list[str] | None = None
+  ) -> str:
+    """Runs deterministic in-container deliverable verification on demand."""
+    paths = list(expected_paths) if expected_paths else list(self.expected_deliverables)
+    report = await run_programmatic_verification(
+        self.session,
+        self.task_profile,
+        self.session.instruction,
+        expected_deliverables=paths,
+        initial_docx_paths=self.initial_docx_paths,
+    )
+    return json.dumps(report, indent=2)
+
+  async def optimize_g1_design(
+      self,
+      mode: str = "surrogate",
+      *,
+      action: str = "status",
+      problem_id: str = "default",
+      param_names: list[str] | None = None,
+      bounds: list[Any] | None = None,
+      sense: str = "min",
+      o_naive: float = 1.0,
+      o_target: float = 0.0,
+      p_score: float = 1.0,
+      surrogate_backend: str = "auto",
+      params: dict[str, Any] | None = None,
+      constraints: dict[str, Any] | None = None,
+      objective: float | None = None,
+      safety_margin: float = 0.0,
+      exploration: float = 0.04,
+      maxiter: int = 45,
+      spec: dict[str, Any] | None = None,
+  ) -> str:
+    """Runs G=1 constrained design optimization targeting s = 0.4*p + 0.6*G*O'."""
+    mode_low = str(mode or "surrogate").strip().lower()
+    if mode_low == "analytical":
+      if not isinstance(spec, dict) or not spec:
+        return "error: mode='analytical' requires a non-empty 'spec' dict"
+      opt_res = _lazy_mod("optimizer").solve_problem(spec)
+      out = opt_res.to_dict()
+      self.p2_context.add(
+          "world_model_state",
+          (
+              f"Analytical optimizer ({opt_res.method}): G={opt_res.verification.G}, "
+              f"p={opt_res.verification.p:.4f}, O'={opt_res.verification.O_prime:.4f}, "
+              f"s={opt_res.verification.s:.4f}, min_margin={opt_res.verification.min_margin:.4g}, "
+              f"x={[round(float(v), 6) for v in opt_res.x]}"
+          ),
+          priority=2.5,
+      )
+      return json.dumps(out, indent=2)
+
+    pa = _lazy_mod("pele_aither")
+    pid = str(problem_id or "default")
+    act = str(action or "status").strip().lower()
+    if act == "init":
+      if not param_names or not bounds:
+        return "error: surrogate action='init' requires param_names and bounds"
+      norm_bounds = [(float(b[0]), float(b[1])) for b in bounds]
+      wm = pa.WorldModelOptimizer(
+          param_names=[str(n) for n in param_names],
+          bounds=norm_bounds,
+          sense=str(sense or "min"),
+          o_naive=float(o_naive),
+          o_target=float(o_target),
+          p_score=float(p_score),
+          surrogate_backend=str(surrogate_backend or "auto"),
+      )
+      self._world_optimizers[pid] = wm
+      summary = wm.summary_for_context()
+      self.p2_context.add("world_model_state", f"[{pid}] {summary}", priority=2.0)
+      return json.dumps({
+          "ok": True,
+          "problem_id": pid,
+          "action": "init",
+          "param_names": wm.param_names,
+          "bounds": wm.bounds,
+          "backend": wm.surrogate_backend,
+          "summary": summary,
+      }, indent=2)
+
+    wm = self._world_optimizers.get(pid)
+    if wm is None:
+      return f"error: unknown optimization problem_id {pid!r}; call action='init' first"
+
+    if act == "observe":
+      if params is None or constraints is None or objective is None:
+        return "error: surrogate action='observe' requires params, constraints, and objective"
+      obs = wm.observe(params, constraints, float(objective))
+      summary = wm.summary_for_context()
+      self.p2_context.add("world_model_state", f"[{pid}] {summary}", priority=2.0)
+      return json.dumps({
+          "ok": True,
+          "problem_id": pid,
+          "index": obs.index,
+          "G": obs.G,
+          "p": obs.p,
+          "O": obs.objective,
+          "O_prime": round(obs.o_prime, 6),
+          "s": round(obs.s, 6),
+          "min_margin": round(obs.min_margin, 6),
+          "summary": summary,
+      }, indent=2)
+
+    if act == "propose":
+      cand = wm.propose_next(
+          safety_margin=float(safety_margin),
+          exploration=float(exploration),
+          maxiter=max(10, min(120, int(maxiter or 45))),
+      )
+      cand_dict = {
+          name: round(float(val), 8)
+          for name, val in zip(wm.param_names, cand)
+      }
+      pred: dict[str, Any] = {}
+      if wm.observations:
+        with contextlib.suppress(Exception):
+          pred = wm.predict(cand_dict)
+      best = wm.best()
+      return json.dumps({
+          "ok": True,
+          "problem_id": pid,
+          "proposed_params": cand_dict,
+          "prediction": pred,
+          "best_observed": (
+              {
+                  "G": best.G,
+                  "s": round(best.s, 6),
+                  "O_prime": round(best.o_prime, 6),
+                  "min_margin": round(best.min_margin, 6),
+                  "params": {
+                      n: round(float(v), 8)
+                      for n, v in zip(wm.param_names, best.params)
+                  },
+              }
+              if best
+              else None
+          ),
+          "observations": len(wm.observations),
+      }, indent=2)
+
+    best = wm.best()
+    return json.dumps({
+        "ok": True,
+        "problem_id": pid,
+        "observations": len(wm.observations),
+        "summary": wm.summary_for_context(),
+        "best": (
+            {
+                "G": best.G,
+                "s": round(best.s, 6),
+                "O_prime": round(best.o_prime, 6),
+                "min_margin": round(best.min_margin, 6),
+                "params": {
+                    n: round(float(v), 8)
+                    for n, v in zip(wm.param_names, best.params)
+                },
+            }
+            if best
+            else None
+        ),
+    }, indent=2)
+
+  async def run_dm_solver_tool(self, name: str, args: dict[str, Any]) -> str:
+    """Executes an offline DarkMatter Node 22 physics solver tool."""
+    mod = _load_dm_solver_module()
+    if mod is None:
+      return f"error: DarkMatter solver module unavailable for {name!r}"
+    async_exec = getattr(mod, "execute_dm_tool_async", None)
+    if callable(async_exec):
+      res = await async_exec(name, args)
+      return json.dumps(res, indent=2) if isinstance(res, (dict, list)) else str(res)
+    sync_exec = getattr(mod, "execute_dm_tool", None)
+    if callable(sync_exec):
+      res = await asyncio.to_thread(sync_exec, name, args)
+      return json.dumps(res, indent=2) if isinstance(res, (dict, list)) else str(res)
+    return f"error: no DarkMatter executor found for {name!r}"
 
   def find_mcp(self, query: str) -> str:
     raw_q = (query or "").strip()
@@ -1698,13 +2576,13 @@ class RoleAgent:
         else posixpath.join(self.session.workdir, path)
     )
 
-  async def bash(self, command: str, timeout_sec: int = 120) -> str:
+  async def bash(self, command: str, timeout_sec: int = 180) -> str:
     cap = int(self.session.limits.get("exec_timeout_sec") or 600)
     left = self.session.time_left()
     if left is not None:
       cap = min(cap, max(1, int(left - self.finish_margin)))
     result = await self.session.exec(
-        command, taskbridge.positive_int(timeout_sec, 120, cap)
+        command, taskbridge.positive_int(timeout_sec, 180, cap)
     )
     note = " (timed out)" if result.get("timed_out") else ""
     return (
@@ -1712,11 +2590,30 @@ class RoleAgent:
         f"{result['output'] or '(no output)'}"
     )
 
-  async def read_file(self, path: str) -> str:
-    data = await self.session.read_file(self._resolve(path))
+  async def read_file(
+      self, path: str, offset: int = 1, limit: int = 0
+  ) -> str:
+    resolved = self._resolve(path)
+    data = await self.session.read_file(resolved)
     if b"\0" in data[:8192]:
+      ext = Path(resolved).suffix.lower()
+      if ext in (".png", ".jpg", ".jpeg", ".webp", ".gif", ".pdf"):
+        return f"{path} is binary/image ({len(data)} bytes); inspect via read_image(path={path!r})"
       return f"{path} is binary ({len(data)} bytes); inspect via read_image or bash"
-    return data.decode("utf-8", "replace") or "(empty file)"
+    text = data.decode("utf-8", "replace")
+    if not text:
+      return "(empty file)"
+    lines = text.splitlines()
+    start = max(1, int(offset or 1))
+    lim = int(limit or 0)
+    if start > 1 or lim > 0:
+      end = len(lines) if lim <= 0 else min(len(lines), start - 1 + lim)
+      sliced = lines[start - 1 : end]
+      numbered = "\n".join(
+          f"{i}: {ln}" for i, ln in enumerate(sliced, start=start)
+      )
+      return f"[{path}: lines {start}-{start + len(sliced) - 1} of {len(lines)}]\n{numbered}"
+    return text
 
   async def check_ifc_clashes(
       self,
@@ -1768,6 +2665,7 @@ def extract_shapes(m, tag):
     settings = ifcopenshell.geom.settings()
     settings.set(settings.USE_WORLD_COORDS, True)
     items = []
+    shaped_elems = []
     for elem in m.by_type("IfcProduct"):
         et = elem.is_a()
         if et in SKIP_TYPES or not getattr(elem, "Representation", None):
@@ -1782,6 +2680,11 @@ def extract_shapes(m, tag):
             name = getattr(elem, "Name", "") or f"#{elem.id()}"
             obj_type = getattr(elem, "ObjectType", "") or ""
             low = f"{et} {name} {obj_type}".lower()
+            is_fixture = (
+                et in {"IfcFireSuppressionTerminal", "IfcFlowTerminal", "IfcLightFixture", "IfcAirTerminal", "IfcSensor", "IfcAlarm"}
+                or ("sprinkler" in low)
+                or (et.startswith("IfcDistribution") and et not in MEP_TYPES)
+            )
             items.append({
                 "id": elem.id(),
                 "type": et,
@@ -1792,17 +2695,25 @@ def extract_shapes(m, tag):
                 "is_tray": et in TRAY_TYPES or ("tray" in low and et in MEP_TYPES),
                 "is_busway": et in BUSWAY_TYPES or ("busway" in low and et in MEP_TYPES),
                 "is_sprinkler": et == "IfcFireSuppressionTerminal" or "sprinkler" in low,
+                "is_fixture": is_fixture,
                 "is_pdu": "pdu" in low and et not in MEP_TYPES,
                 "min": mn,
                 "max": mx,
             })
+            shaped_elems.append((elem, shape, f"{et}:{name}"))
         except Exception:
             continue
-    return items
+    return items, shaped_elems
 
-items = extract_shapes(model, "main")
-bg_items = extract_shapes(ifcopenshell.open(bg_path), "bg") if (bg_path and os.path.exists(bg_path)) else []
+items, main_shaped = extract_shapes(model, "main")
+if bg_path and os.path.exists(bg_path):
+    bg_model = ifcopenshell.open(bg_path)
+    bg_items, bg_shaped = extract_shapes(bg_model, "bg")
+else:
+    bg_model = None
+    bg_items, bg_shaped = [], []
 all_items = items + bg_items
+all_shaped = main_shaped + bg_shaped
 
 mep_items = [it for it in items if it["is_mep"]]
 overhead_mep = [it for it in mep_items if it["max"][2] > 0.0]
@@ -1817,8 +2728,61 @@ elif overhead_mep and mep_z_min < 2600.0:
 def fmt_box(it):
     return [round(float(x), 1) for x in (*it["min"], *it["max"])]
 
-# 1. ALL-PAIRS hard clash detection (> tol_mm on all 3 axes) across EVERY shaped IfcProduct
+# 0. Native ifcopenshell.geom.tree BVH triangle-mesh collision detection (allow_touching=False)
+bvh_available = False
+bvh_clashes = []
+try:
+    if hasattr(ifcopenshell.geom, "tree") and all_shaped:
+        tree = ifcopenshell.geom.tree()
+        if hasattr(tree, "clash_collision_many"):
+            added_elems = []
+            elem_label = {}
+            for elem, shape, lbl in all_shaped:
+                try:
+                    tree.add_element(shape)
+                    added_elems.append(elem)
+                    elem_label[elem.id()] = lbl
+                except Exception:
+                    try:
+                        tree.add_element(elem, shape)
+                        added_elems.append(elem)
+                        elem_label[elem.id()] = lbl
+                    except Exception:
+                        continue
+            if added_elems:
+                bvh_available = True
+                raw_clashes = tree.clash_collision_many(
+                    added_elems, added_elems, allow_touching=False
+                )
+                seen_pairs = set()
+                for cl in raw_clashes or []:
+                    ea = getattr(cl, "a", None)
+                    eb = getattr(cl, "b", None)
+                    if ea is None or eb is None:
+                        continue
+                    ia = ea.id() if hasattr(ea, "id") else id(ea)
+                    ib = eb.id() if hasattr(eb, "id") else id(eb)
+                    if ia == ib:
+                        continue
+                    pk = (min(ia, ib), max(ia, ib))
+                    if pk in seen_pairs:
+                        continue
+                    seen_pairs.add(pk)
+                    la = elem_label.get(ia) or f"{ea.is_a()}:{getattr(ea, 'Name', '') or f'#{ia}'}"
+                    lb = elem_label.get(ib) or f"{eb.is_a()}:{getattr(eb, 'Name', '') or f'#{ib}'}"
+                    bvh_clashes.append({
+                        "a": la,
+                        "b": lb,
+                        "clash_type": str(getattr(cl, "clash_type", "collision")),
+                        "distance_mm": round(float(getattr(cl, "distance", 0.0) or 0.0) * 1000.0, 2),
+                        "fix_hint": "Separate distinct solids by >= 1-5 mm positive clearance (0.0 mm coplanar flush contact triggers BVH ERR_CLASH)",
+                    })
+except Exception:
+    pass
+
+# 1. ALL-PAIRS hard clash detection (> tol_mm on all 3 axes) + 0.0 mm coplanar face-touch hazard check
 hard_clashes = []
+coplanar_touches = []
 by_category = {"bg_vs_bg": 0, "mep_vs_bg": 0, "mep_cross_service": 0, "same_service_junction": 0}
 n = len(all_items)
 for i in range(n):
@@ -1826,15 +2790,15 @@ for i in range(n):
     for j in range(i + 1, n):
         b = all_items[j]
         ov = np.minimum(a["max"], b["max"]) - np.maximum(a["min"], b["min"])
+        if not a["is_mep"] and not b["is_mep"]:
+            cat = "bg_vs_bg"
+        elif a["is_mep"] != b["is_mep"]:
+            cat = "mep_vs_bg"
+        elif a["type"] == b["type"]:
+            cat = "same_service_junction"
+        else:
+            cat = "mep_cross_service"
         if ov[0] > tol_mm and ov[1] > tol_mm and ov[2] > tol_mm:
-            if not a["is_mep"] and not b["is_mep"]:
-                cat = "bg_vs_bg"
-            elif a["is_mep"] != b["is_mep"]:
-                cat = "mep_vs_bg"
-            elif a["type"] == b["type"]:
-                cat = "same_service_junction"
-            else:
-                cat = "mep_cross_service"
             by_category[cat] += 1
             entry = {
                 "category": cat,
@@ -1845,8 +2809,23 @@ for i in range(n):
                 "overlap_mm": [round(float(x), 1) for x in ov],
             }
             if cat == "same_service_junction":
-                entry["fix_hint"] = "Butt-join branch to trunk OUTER FACE (0-1mm gap, overlap <=2mm), not trunk centerline"
+                entry["fix_hint"] = "Butt-join branch 1-2 mm outside trunk OUTER FACE (no solid overlap and no 0.0 mm flush BVH touch)"
             hard_clashes.append(entry)
+        else:
+            ov_s = sorted(float(x) for x in ov)
+            # Flag 0.0 mm coplanar face/edge-touch contact (min axis >= -0.5 mm, max axis > tol_mm)
+            if ov_s[0] >= -0.5 and ov_s[2] > tol_mm:
+                coplanar_touches.append({
+                    "category": cat,
+                    "a": f"{a['type']}:{a['name']}",
+                    "b": f"{b['type']}:{b['name']}",
+                    "overlap_mm": [round(float(x), 2) for x in ov],
+                    "fix_hint": (
+                        "Maintain 1-2 mm positive clearance gap at outer-face butt-joint so BVH does not flag 0.0 mm flush contact"
+                        if cat == "same_service_junction"
+                        else "0.0 mm coplanar face-touch triggers BVH collision (ERR_CLASH)! Offset/trim one solid by >= 1-5 mm positive clearance."
+                    ),
+                })
 
 # 2. Pipe insulation envelope clashes (+ins_mm radial on pipes vs non-pipe elements)
 insulation_clashes = []
@@ -1869,7 +2848,7 @@ if ins_mm > 0.0:
                     "overlap_with_insulation_mm": [round(float(x), 1) for x in ov],
                 })
 
-# 3. MEP Code-Compliance Checks (headroom, tray-busway 300mm, sprinkler 460mm, PDU 1800mm)
+# 3. MEP Code-Compliance Checks (clear height incl. overhead fixtures, stacked-MEP >=300mm, tray-busway 300mm, sprinkler 460mm, PDU 1800mm)
 code_violations = []
 for a in overhead_mep:
     if a["min"][2] < 2600.0 - 0.5:
@@ -1878,6 +2857,41 @@ for a in overhead_mep:
             "elem": f"{a['type']}:{a['name']}",
             "z_min_mm": round(float(a["min"][2]), 1),
         })
+
+# Broaden clear_height to suspended/overhead fixtures (IfcFireSuppressionTerminal, overhead distribution fixtures)
+# Exclude floor-mounted equipment (z_min <= 50 mm, e.g. racks/CRAHs/PDUs sitting on AFF=0)
+for it in all_items:
+    if it["is_fixture"] and 50.0 < float(it["min"][2]) < 2600.0 - 0.5:
+        code_violations.append({
+            "rule": "clear_height_2600mm_overhead_fixture",
+            "elem": f"{it['type']}:{it['name']}",
+            "z_min_mm": round(float(it["min"][2]), 1),
+            "note": "Overhead fixture/sprinkler below 2600 mm AFF clear height",
+        })
+
+# General stacked-MEP vertical headroom check (>= 300 mm) across ALL horizontally overlapping MEP runs
+# at different Z tiers — both overhead AND under-floor (Z < 0) (ANSI/TIA-569-B / TIA-942)
+m_len = len(mep_items)
+for i in range(m_len):
+    a = mep_items[i]
+    for j in range(i + 1, m_len):
+        b = mep_items[j]
+        if a["type"] == b["type"] and not a["is_tray"]:
+            continue
+        hgap_x = max(0.0, max(float(a["min"][0] - b["max"][0]), float(b["min"][0] - a["max"][0])))
+        hgap_y = max(0.0, max(float(a["min"][1] - b["max"][1]), float(b["min"][1] - a["max"][1])))
+        if hgap_x <= 0.0 and hgap_y <= 0.0:
+            v_gap = max(float(a["min"][2] - b["max"][2]), float(b["min"][2] - a["max"][2]))
+            if 0.0 <= v_gap < 300.0 - 0.5:
+                zone = "underfloor" if max(float(a["max"][2]), float(b["max"][2])) <= 0.0 else "overhead"
+                code_violations.append({
+                    "rule": "tray_stack_headroom",
+                    "zone": zone,
+                    "a": f"{a['type']}:{a['name']}",
+                    "b": f"{b['type']}:{b['name']}",
+                    "vertical_gap_mm": round(v_gap, 1),
+                    "required_mm": 300.0,
+                })
 
 trays = [it for it in mep_items if it["is_tray"]]
 busways = [it for it in mep_items if it["is_busway"]]
@@ -1935,13 +2949,18 @@ out = {
     "mep_z_min_mm": round(mep_z_min, 1),
     "mep_z_max_mm": round(mep_z_max, 1),
     "scale_warning": scale_warning,
+    "bvh_available": bvh_available,
+    "bvh_clash_count": len(bvh_clashes),
+    "coplanar_touch_count": len(coplanar_touches),
     "hard_clash_count": len(hard_clashes),
     "hard_clashes_by_category": by_category,
     "insulation_clash_count": len(insulation_clashes),
     "code_violation_count": len(code_violations),
+    "top_bvh_clashes": bvh_clashes[:25],
+    "top_coplanar_touches": coplanar_touches[:25],
     "top_hard_clashes": hard_clashes[:25],
     "top_insulation_clashes": insulation_clashes[:10],
-    "top_code_violations": code_violations[:15],
+    "top_code_violations": code_violations[:25],
 }
 print(json.dumps(out, indent=2))
 """
@@ -1974,10 +2993,56 @@ print(json.dumps(out, indent=2))
     dedup = sorted(set(chosen))[:4]
     return dedup or list(range(1, min(total_pages, 3) + 1))
 
+  @staticmethod
+  def _parse_crop_box(crop: str) -> tuple[float, float, float, float] | None:
+    if not crop or not str(crop).strip():
+      return None
+    parts = [p.strip() for p in str(crop).split(",")]
+    if len(parts) != 4:
+      return None
+    try:
+      x0, y0, x1, y1 = (float(p) for p in parts)
+    except ValueError:
+      return None
+    x0 = max(0.0, min(1.0, x0))
+    y0 = max(0.0, min(1.0, y0))
+    x1 = max(0.0, min(1.0, x1))
+    y1 = max(0.0, min(1.0, y1))
+    if x1 <= x0 + 1e-3 or y1 <= y0 + 1e-3:
+      return None
+    return (x0, y0, x1, y1)
+
+  @staticmethod
+  def _crop_image_bytes(
+      data: bytes, box: tuple[float, float, float, float] | None
+  ) -> tuple[bytes, str]:
+    """Crops raster image bytes to normalized `(x0, y0, x1, y1)` using Pillow if available."""
+    if box is None:
+      return data, ""
+    try:
+      import io  # pylint: disable=import-outside-toplevel
+      from PIL import Image  # type: ignore  # pylint: disable=import-outside-toplevel
+
+      with Image.open(io.BytesIO(data)) as img:
+        w, h = img.size
+        px_box = (
+            int(round(box[0] * w)),
+            int(round(box[1] * h)),
+            max(int(round(box[0] * w)) + 1, int(round(box[2] * w))),
+            max(int(round(box[1] * h)) + 1, int(round(box[3] * h))),
+        )
+        cropped = img.crop(px_box)
+        buf = io.BytesIO()
+        cropped.save(buf, format="PNG")
+        return buf.getvalue(), f" crop={box} ({px_box[2]-px_box[0]}x{px_box[3]-px_box[1]}px)"
+    except Exception:  # pylint: disable=broad-exception-caught
+      return data, ""
+
   async def read_image(
-      self, path: str, pages: str = "1-3", dpi: int = 150
+      self, path: str, pages: str = "1-3", dpi: int = 150, crop: str = ""
   ) -> str | list[dict[str, Any]]:
     resolved = self._resolve(path)
+    crop_box = self._parse_crop_box(crop)
     disable_vision = os.environ.get("PELE_DISABLE_VISION", "").strip().lower() in ("1", "true", "yes")
     if disable_vision or (_is_bonsai_or_qwen(self.model) and "zeal" not in self.model.lower()):
       if resolved.lower().endswith(".pdf"):
@@ -2006,13 +3071,15 @@ print(json.dumps(out, indent=2))
       data = await self.session.read_file(resolved)
       if not data:
         return f"error: {path} is empty (0 bytes)"
-      b64 = base64.b64encode(data).decode("ascii")
+      out_bytes, crop_note = self._crop_image_bytes(data, crop_box)
+      out_mime = "image/png" if crop_note else mime_map[ext]
+      b64 = base64.b64encode(out_bytes).decode("ascii")
       return [
-          {"type": "text", "text": f"Image {path} ({len(data)} bytes)"},
-          {"type": "image_url", "image_url": {"url": f"data:{mime_map[ext]};base64,{b64}"}},
+          {"type": "text", "text": f"Image {path} ({len(out_bytes)} bytes{crop_note})"},
+          {"type": "image_url", "image_url": {"url": f"data:{out_mime};base64,{b64}"}},
       ]
     if low.endswith(".pdf"):
-      safe_dpi = max(72, min(250, int(dpi or 150)))
+      safe_dpi = max(72, min(300, int(dpi or 150)))
       try:
         import fitz  # type: ignore  # pylint: disable=import-outside-toplevel
 
@@ -2023,13 +3090,24 @@ print(json.dumps(out, indent=2))
             pno for pno in sel if len((doc[pno - 1].get_text("text") or "").strip()) < 30
         ]
         ocr_note = f"; low-text/scanned pages={low_text}" if low_text else ""
+        crop_label = f"; crop={crop_box}" if crop_box else ""
         blocks: list[dict[str, Any]] = [
-            {"type": "text", "text": f"PDF {path} ({len(doc)} pages; rendered {sel}{ocr_note})"}
+            {"type": "text", "text": f"PDF {path} ({len(doc)} pages; rendered {sel}{ocr_note}{crop_label})"}
         ]
         zoom = safe_dpi / 72.0
         mat = fitz.Matrix(zoom, zoom)
         for pno in sel:
-          pix = doc[pno - 1].get_pixmap(matrix=mat, alpha=False)
+          pg = doc[pno - 1]
+          clip_rect = None
+          if crop_box is not None:
+            r = pg.rect
+            clip_rect = fitz.Rect(
+                r.x0 + crop_box[0] * r.width,
+                r.y0 + crop_box[1] * r.height,
+                r.x0 + crop_box[2] * r.width,
+                r.y0 + crop_box[3] * r.height,
+            )
+          pix = pg.get_pixmap(matrix=mat, clip=clip_rect, alpha=False)
           b64 = base64.b64encode(pix.tobytes("png")).decode("ascii")
           blocks.append(
               {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64}"}}
@@ -2179,7 +3257,7 @@ async def connect_mcp(
   ]
   if (
       len(json.dumps(functions)) <= DIRECT_MCP_CHARS
-      and len(CORE_TOOLS) + len(functions) <= MAX_TOOLS
+      and len(CORE_TOOLS) + len(_load_dm_solver_tools()) + len(functions) <= MAX_TOOLS
   ):
     return mcp, functions, MCP_DIRECT
   servers: dict[str, list[str]] = {}
@@ -2275,128 +3353,1137 @@ async def _solve_offline_deterministic(session: taskbridge.Session) -> str:
   return session.final_message
 
 
+@dataclasses.dataclass
+class IntakePacket:
+  """Turn-0 Auto-Intake summary injected before Planner Turn 1."""
+
+  workspace_files: list[str]
+  workspace_tree: str
+  chunks_indexed: int
+  doc_index: Any
+  deliverable_paths: list[str]
+  hard_constraints: list[str]
+  scanned_pdfs: list[str]
+  legacy_xls: list[str]
+  mcp_summary: str
+  pinned_contract: str
+  initial_docx_paths: list[str] = dataclasses.field(default_factory=list)
+
+
+_DELIV_PATH_RE = re.compile(
+    r"(?:^|[\s`\"'(])"
+    r"((?:output/|/app/output/|/app/files/|files/|/app/|/filesystem/)?[A-Za-z0-9_./-]+"
+    r"\.(?:zip|docx|xlsx|pdf|ifc|dxf|py|json|csv|md|step|stp|png|yaml|yml))"
+    r"(?=$|[\s`\"'),;:!?]|\.(?:\s|$))",
+    re.I,
+)
+_HARD_CONSTRAINT_RE = re.compile(
+    r"\b(?:must|shall|required|minimum|maximum|at least|at most|no more than|"
+    r"not exceed|clearance|factor of safety|g\s*=\s*1|zero|forbidden|do not|"
+    r"never|exactly one)\b|<=|>=",
+    re.I,
+)
+
+
+def _deduplicate_deliverable_paths(
+    paths: Sequence[str], workdir: str = ""
+) -> list[str]:
+  """Deduplicates deliverable paths, dropping relative suffixes of already-extracted fuller paths."""
+  try:
+    return list(
+        _lazy_mod("pele_aither").deduplicate_deliverable_paths(
+            paths, workdir=workdir
+        )
+    )
+  except Exception:  # pylint: disable=broad-exception-caught
+    return list(dict.fromkeys(str(p) for p in paths if str(p).strip()))
+
+
+def _extract_deliverable_paths(
+    instruction: str, *, workdir: str = ""
+) -> list[str]:
+  """Extracts explicitly mentioned candidate deliverable file paths from the task prompt."""
+  seen: set[str] = set()
+  out: list[str] = []
+  for match in _DELIV_PATH_RE.finditer(instruction or ""):
+    raw = match.group(1).strip().lstrip("./")
+    if match.group(1).strip().startswith("/"):
+      raw = "/" + raw.lstrip("/")
+    low = raw.lower()
+    if any(
+        bad in low
+        for bad in ("http://", "https://", "artifacts/", "grader", "tests/")
+    ):
+      continue
+    # Retain output/*, files/*, /app/files/*, /filesystem/*, submission.zip, FINAL_MESSAGE.md,
+    # or explicit top-level deliverable filenames
+    if (
+        low.startswith(("output/", "/app/output/", "files/", "/app/files/", "/filesystem/"))
+        or low in ("submission.zip", "final_message.md")
+        or ("output/" in low)
+        or (low.endswith((".zip", ".docx", ".xlsx", ".ifc", ".dxf", ".py")) and "/" not in raw)
+    ):
+      norm = raw[len("/app/") :] if raw.startswith("/app/") else raw
+      if norm and norm not in seen:
+        seen.add(norm)
+        out.append(norm)
+  return _deduplicate_deliverable_paths(out, workdir=workdir)[:25]
+
+
+def _extract_hard_constraints(instruction: str) -> list[str]:
+  """Extracts concise hard engineering constraints from the instruction for P2 pinning."""
+  constraints: list[str] = []
+  seen: set[str] = set()
+  for raw_line in (instruction or "").splitlines():
+    line = re.sub(r"^\s*[-*•\d.)]+\s*", "", raw_line).strip()
+    if len(line) < 12 or len(line) > 260:
+      continue
+    if _HARD_CONSTRAINT_RE.search(line):
+      key = line.lower()[:80]
+      if key not in seen:
+        seen.add(key)
+        constraints.append(line)
+      if len(constraints) >= 18:
+        break
+  return constraints
+
+
+def _format_mcp_inventory(
+    mcp: dict[str, tuple[MCPServer, dict[str, Any]]]
+) -> str:
+  """Groups connected MCP tools by server AND app prefix, flagging Pydantic wrappers."""
+  if not mcp:
+    return "MCP servers: none"
+  by_srv: dict[str, list[str]] = {}
+  by_srv_app: dict[str, dict[str, list[str]]] = {}
+  wrapped_examples: list[str] = []
+  for full_name, (srv, meta) in sorted(mcp.items()):
+    by_srv.setdefault(srv.name, []).append(full_name)
+    raw_tool = str(meta.get("name") or full_name.split("__", 1)[-1])
+    parts = [p for p in re.split(r"[_-]+", raw_tool) if p]
+    if len(parts) >= 2 and re.match(r"^v\d+$", parts[1], re.I):
+      app_prefix = f"{parts[0]}_{parts[1]}".lower()
+    elif len(parts) >= 2 and parts[1].lower() in ("js", "db", "api", "mcp"):
+      app_prefix = f"{parts[0]}_{parts[1]}".lower()
+    else:
+      app_prefix = (parts[0] if parts else raw_tool).lower()
+    by_srv_app.setdefault(srv.name, {}).setdefault(app_prefix, []).append(full_name)
+    schema = meta.get("inputSchema") or {}
+    req = list(schema.get("required") or [])
+    if len(req) == 1 and req[0] in ("request", "input", "params", "payload"):
+      if len(wrapped_examples) < 6:
+        wrapped_examples.append(f"{full_name}({req[0]}=...)")
+  lines = [
+      f"MCP servers connected ({len(by_srv)} servers, {len(mcp)} total tools — probe every distinct app ONCE; do NOT re-poll empty apps):"
+  ]
+  for srv_name, names in by_srv.items():
+    app_map = by_srv_app.get(srv_name) or {}
+    if len(app_map) > 1:
+      app_summary = ", ".join(
+          f"{app}({len(tlist)})"
+          for app, tlist in sorted(app_map.items(), key=lambda kv: (-len(kv[1]), kv[0]))[:16]
+      )
+      lines.append(
+          f"  - {srv_name} ({len(names)} tools across {len(app_map)} apps): {app_summary}"
+      )
+    else:
+      preview = ", ".join(names[:10])
+      more = f" (+{len(names) - 10} more)" if len(names) > 10 else ""
+      lines.append(f"  - {srv_name} ({len(names)} tools): {preview}{more}")
+  if wrapped_examples:
+    lines.append(
+        "  - Note: FastMCP wrapper schemas detected (e.g. "
+        + ", ".join(wrapped_examples)
+        + "); harness auto-wraps flat kwargs automatically."
+    )
+  return "\n".join(lines)
+
+
+async def turn0_auto_intake(
+    session: taskbridge.Session,
+    mcp: dict[str, tuple[MCPServer, dict[str, Any]]],
+) -> IntakePacket:
+  """Turn-0 Auto-Intake: scans workspace tree, indexes docs, inventories MCP, pins contract."""
+  pa = _lazy_mod("pele_aither")
+  doc_index = pa.TaskDocIndex()
+  sid = re.sub(r"[^A-Za-z0-9_-]", "", str(getattr(session, "session_id", "0")))[:16] or "0"
+  tmp_extract = f"/tmp/_pele_intake_{sid}.json"
+  intake_script = r"""
+import json, pathlib, re, shutil, subprocess, sys, tempfile, time, zipfile
+import xml.etree.ElementTree as ET
+
+out_path = sys.argv[1]
+root = pathlib.Path('.').resolve()
+FORBIDDEN = {'artifact', 'artifacts', 'grader', 'graders', '.git', '__pycache__', 'node_modules', '.venv', 'venv', '.pytest_cache'}
+TEXT_EXTS = {'.md', '.txt', '.csv', '.tsv', '.json', '.yaml', '.yml', '.py', '.dxf', '.eml', '.xml', '.htm', '.html'}
+TAG_EXTS = {'.xml', '.htm', '.html'}
+MAX_PER_FILE = 200_000
+MAX_TOTAL = 4_500_000
+OCR_MAX_PAGES = 10
+OCR_MAX_SEC = 20.0
+
+files_info = []
+docs = {}
+scanned_pdfs = []
+legacy_xls = []
+total_chars = 0
+ocr_state = {'pages': 0, 'start': time.monotonic()}
+has_ocr_bins = bool(shutil.which('pdftoppm') and shutil.which('tesseract'))
+
+def is_forbidden(p, base):
+    try:
+        parts = p.relative_to(base).parts
+    except ValueError:
+        parts = p.parts
+    return any(part.lower() in FORBIDDEN for part in parts)
+
+def ocr_pdf_bounded(p):
+    if not has_ocr_bins:
+        return ''
+    rem_pages = OCR_MAX_PAGES - ocr_state['pages']
+    if rem_pages <= 0 or (time.monotonic() - ocr_state['start']) >= OCR_MAX_SEC:
+        return ''
+    max_p = min(rem_pages, 4)
+    chunks = []
+    with tempfile.TemporaryDirectory() as td:
+        for pno in range(1, max_p + 1):
+            if (time.monotonic() - ocr_state['start']) >= OCR_MAX_SEC:
+                break
+            pref = str(pathlib.Path(td) / f'p_{pno}')
+            r1 = subprocess.run(
+                ['pdftoppm', '-png', '-r', '150', '-f', str(pno), '-l', str(pno), str(p), pref],
+                capture_output=True, timeout=8, check=False,
+            )
+            imgs = sorted(pathlib.Path(td).glob(f'p_{pno}*.png'))
+            if r1.returncode != 0 or not imgs:
+                break
+            ocr_state['pages'] += 1
+            r2 = subprocess.run(
+                ['tesseract', str(imgs[0]), 'stdout'],
+                capture_output=True, text=True, timeout=8, check=False,
+            )
+            if r2.returncode == 0 and r2.stdout.strip():
+                chunks.append(f'--- OCR PAGE {pno} ---\n' + r2.stdout.strip())
+    return '\n'.join(chunks)
+
+def extract_pdf(p):
+    try:
+        import fitz
+        d = fitz.open(str(p))
+        pages = [pg.get_text('text') or '' for pg in d]
+        n = max(1, len(pages))
+        txt = '\n'.join(pages)
+        return txt, len(txt.strip()) / n
+    except Exception:
+        pass
+    try:
+        import pypdf
+        r = pypdf.PdfReader(str(p))
+        pages = [pg.extract_text() or '' for pg in r.pages]
+        n = max(1, len(pages))
+        txt = '\n'.join(pages)
+        return txt, len(txt.strip()) / n
+    except Exception:
+        return '', 0.0
+
+def extract_docx(p):
+    try:
+        with zipfile.ZipFile(p, 'r') as zf:
+            xml_bytes = zf.read('word/document.xml')
+        tree = ET.fromstring(xml_bytes)
+        return '\n'.join(t.strip() for t in tree.itertext() if t and t.strip())
+    except Exception:
+        return ''
+
+def extract_xlsx(p):
+    try:
+        import openpyxl
+        wb = openpyxl.load_workbook(str(p), read_only=True, data_only=True)
+        parts = []
+        for sname in wb.sheetnames[:12]:
+            ws = wb[sname]
+            parts.append(f'### Sheet: {sname}')
+            for idx, row in enumerate(ws.iter_rows(values_only=True)):
+                if idx >= 120:
+                    break
+                vals = [str(v) if v is not None else '' for v in row[:20]]
+                if any(vals):
+                    parts.append('\t'.join(vals))
+        wb.close()
+        return '\n'.join(parts)
+    except Exception:
+        # Fallback for UTF-8 TSV/text-shaped .xlsx exports (non-ZIP)
+        try:
+            raw = p.read_bytes()
+            if b'\x00' not in raw[:4096] and not raw[:4].startswith(b'PK\x03\x04'):
+                return raw.decode('utf-8', 'replace')
+        except Exception:
+            pass
+        return ''
+
+def extract_xls(p):
+    try:
+        import xlrd
+        wb = xlrd.open_workbook(str(p))
+        parts = []
+        for sh in wb.sheets()[:12]:
+            parts.append(f'### Sheet: {sh.name}')
+            for r_idx in range(min(sh.nrows, 120)):
+                vals = [str(sh.cell_value(r_idx, c_idx)) for c_idx in range(min(sh.ncols, 20))]
+                if any(v.strip() for v in vals):
+                    parts.append('\t'.join(vals))
+        return '\n'.join(parts)
+    except Exception:
+        return ''
+
+scan_roots = [(root, '')]
+fs_root = pathlib.Path('/filesystem')
+if fs_root.is_dir():
+    try:
+        if fs_root.resolve() != root:
+            scan_roots.append((fs_root.resolve(), '/filesystem/'))
+    except Exception:
+        pass
+
+for base_dir, prefix in scan_roots:
+    for p in sorted(base_dir.rglob('*')):
+        if not p.is_file() or is_forbidden(p, base_dir):
+            continue
+        rel = prefix + p.relative_to(base_dir).as_posix()
+        sz = p.stat().st_size
+        ext = p.suffix.lower()
+        files_info.append((rel, sz, ext))
+        if ext == '.xls':
+            legacy_xls.append(rel)
+        if total_chars >= MAX_TOTAL or sz > 6 * 1024 * 1024:
+            continue
+        txt = ''
+        if ext in TEXT_EXTS:
+            raw = p.read_bytes()
+            if b'\x00' not in raw[:4096]:
+                txt = raw.decode('utf-8', 'replace')
+                if ext in TAG_EXTS:
+                    txt = re.sub(r'<[^>]+>', ' ', txt)
+                    txt = re.sub(r'[ \t]{2,}', ' ', txt)
+        elif ext == '.pdf':
+            txt, cpp = extract_pdf(p)
+            if cpp < 30.0:
+                scanned_pdfs.append(rel)
+                ocr_txt = ocr_pdf_bounded(p)
+                if ocr_txt:
+                    txt = (txt + '\n' + ocr_txt).strip()
+        elif ext == '.docx' and not p.name.startswith('~$'):
+            txt = extract_docx(p)
+        elif ext == '.xlsx' and not p.name.startswith('~$'):
+            txt = extract_xlsx(p)
+        elif ext == '.xls' and not p.name.startswith('~$'):
+            txt = extract_xls(p)
+        if txt:
+            clipped = txt[:MAX_PER_FILE]
+            docs[rel] = clipped
+            total_chars += len(clipped)
+
+pathlib.Path(out_path).write_text(json.dumps(docs), encoding='utf-8')
+initial_docx = []
+for base_dir, _ in scan_roots:
+    for p in sorted(base_dir.rglob('*.docx')):
+        if p.is_file() and not p.name.startswith('~$') and not is_forbidden(p, base_dir):
+            rp = str(p.resolve())
+            if rp not in initial_docx:
+                initial_docx.append(rp)
+tree_lines = [f'{rel} ({sz} B)' for rel, sz, _ in files_info[:180]]
+if len(files_info) > 180:
+    tree_lines.append(f'... (+{len(files_info) - 180} more files)')
+print(json.dumps({
+    'file_count': len(files_info),
+    'files': [rel for rel, _, _ in files_info[:500]],
+    'tree': '\n'.join(tree_lines),
+    'extracted_files': len(docs),
+    'total_chars': total_chars,
+    'scanned_pdfs': scanned_pdfs[:40],
+    'legacy_xls': legacy_xls[:40],
+    'initial_docx': initial_docx[:200],
+}))
+"""
+  workspace_files: list[str] = []
+  workspace_tree = "(workspace scan unavailable)"
+  scanned_pdfs: list[str] = []
+  legacy_xls: list[str] = []
+  initial_docx_paths: list[str] = []
+  chunks_indexed = 0
+
+  b64_script = base64.b64encode(intake_script.encode("utf-8")).decode("ascii")
+  cmd = (
+      f"python3 -c \"import base64,sys; exec(base64.b64decode('{b64_script}').decode())\" "
+      f"{shlex.quote(tmp_extract)}"
+  )
+  try:
+    res = await session.exec(cmd, timeout_sec=60)
+    for line in reversed((res.get("output") or "").splitlines()):
+      s = line.strip()
+      if s.startswith("{") and s.endswith("}"):
+        meta = json.loads(s)
+        workspace_files = list(meta.get("files") or [])
+        workspace_tree = str(meta.get("tree") or "(empty workspace)")
+        scanned_pdfs = list(meta.get("scanned_pdfs") or [])
+        legacy_xls = list(meta.get("legacy_xls") or [])
+        initial_docx_paths = list(meta.get("initial_docx") or [])
+        break
+    with contextlib.suppress(Exception):
+      raw_json = await session.read_file(tmp_extract)
+      docs_map = json.loads(raw_json.decode("utf-8", "replace"))
+      if isinstance(docs_map, dict) and docs_map:
+        chunks_indexed = doc_index.index_text_map(
+            docs_map, workdir=session.workdir
+        )
+    with contextlib.suppress(Exception):
+      await session.exec(f"rm -f {shlex.quote(tmp_extract)}", timeout_sec=10)
+  except Exception as exc:  # pylint: disable=broad-exception-caught
+    await session.log(f"turn0_auto_intake remote scan fallback: {exc}")
+
+  # Local directory fallback (e.g. unit tests running directly against a local temp workdir)
+  if chunks_indexed == 0 and Path(session.workdir).is_dir():
+    with contextlib.suppress(Exception):
+      chunks_indexed = doc_index.index_directory(session.workdir)
+      if not workspace_files:
+        root_p = Path(session.workdir).resolve()
+        workspace_files = [
+            p.relative_to(root_p).as_posix()
+            for p in sorted(root_p.rglob("*"))
+            if p.is_file()
+            and not doc_index._is_forbidden(p, root_p)  # pylint: disable=protected-access
+        ][:500]
+        workspace_tree = "\n".join(workspace_files[:180]) or "(empty workspace)"
+
+  deliverable_paths = _extract_deliverable_paths(
+      session.instruction, workdir=session.workdir
+  )
+  hard_constraints = _extract_hard_constraints(session.instruction)
+  mcp_summary = _format_mcp_inventory(mcp)
+
+  contract_lines = [
+      "## Turn-0 Auto-Intake Summary",
+      f"- Indexed workspace chunks: {chunks_indexed} (use `search_task_docs` for instant cited lookups)",
+      f"- Workspace files discovered: {len(workspace_files)}",
+  ]
+  if scanned_pdfs:
+    contract_lines.append(
+        "- SCANNED_PDF (<30 chars/page — inspect via `read_image` + `tesseract` OCR): "
+        + ", ".join(scanned_pdfs)
+    )
+  if legacy_xls:
+    contract_lines.append(
+        "- LEGACY_XLS (use `xlrd` or `soffice --headless --convert-to xlsx`): "
+        + ", ".join(legacy_xls)
+    )
+  if deliverable_paths:
+    contract_lines.append(
+        "- Candidate deliverable paths: " + ", ".join(deliverable_paths)
+    )
+  contract_lines.append(mcp_summary)
+  contract_lines.append(f"### Workspace Tree\n{workspace_tree[:6000]}")
+  pinned_contract = "\n".join(contract_lines)
+
+  await session.log(
+      json.dumps({
+          "event": "turn0_intake",
+          "files": len(workspace_files),
+          "chunks_indexed": chunks_indexed,
+          "scanned_pdfs": len(scanned_pdfs),
+          "legacy_xls": len(legacy_xls),
+          "deliverable_paths": deliverable_paths[:10],
+          "hard_constraints": len(hard_constraints),
+      })
+  )
+  return IntakePacket(
+      workspace_files=workspace_files,
+      workspace_tree=workspace_tree,
+      chunks_indexed=chunks_indexed,
+      doc_index=doc_index,
+      deliverable_paths=deliverable_paths,
+      hard_constraints=hard_constraints,
+      scanned_pdfs=scanned_pdfs,
+      legacy_xls=legacy_xls,
+      mcp_summary=mcp_summary,
+      pinned_contract=pinned_contract,
+      initial_docx_paths=initial_docx_paths,
+  )
+
+
 async def _probe_container_cad_fem_capabilities(
     session: taskbridge.Session,
 ) -> dict[str, Any]:
-  """Probes cached Harbor CAD/FEM/GIS/OCR binaries & Python packages once per session."""
-  ht = _lazy_mod("harbor_tools")
-  return await ht.probe_container_toolchain(session)
+  """Probes cached Harbor CAD/FEM/GIS/OCR binaries & Python packages resiliently."""
+  fallback = {
+      "scope": "fallback",
+      "binaries": {},
+      "python_packages": {},
+      "mcp_servers": [
+          str(s.get("name") or "")
+          for s in (getattr(session, "mcp_servers", None) or [])
+          if isinstance(s, dict)
+      ],
+      "has_freecad": False,
+      "has_fem": False,
+      "has_ccx": False,
+      "has_gmsh": False,
+      "has_gdal": False,
+      "has_proj": False,
+      "has_ocr": False,
+      "has_libreoffice": False,
+      "has_freecad_mcp": False,
+  }
+  try:
+    ht = _lazy_mod("harbor_tools")
+    res = await ht.probe_container_toolchain(session)
+    if isinstance(res, dict):
+      return res
+  except Exception as exc:  # pylint: disable=broad-exception-caught
+    with contextlib.suppress(Exception):
+      await session.log(f"toolchain probe degraded gracefully: {exc}")
+  return fallback
+
+
+def _format_toolchain_summary(caps: dict[str, Any]) -> str:
+  """Formats concise capability line with resilient fallback."""
+  try:
+    return str(_lazy_mod("harbor_tools").format_toolchain_summary(caps))
+  except Exception:  # pylint: disable=broad-exception-caught
+    bins = [k for k, v in (caps.get("binaries") or {}).items() if v]
+    pkgs = [k for k, v in (caps.get("python_packages") or {}).items() if v]
+    mcps = list(caps.get("mcp_servers") or [])
+    return (
+        f"Container CAD/FEM/GIS capabilities: binaries={bins or ['none']}; "
+        f"python_packages={pkgs or ['none']}; mcp_servers={mcps or ['none']}"
+    )
 
 
 async def run_programmatic_verification(
     session: taskbridge.Session,
     profile: str,
     instruction: str = "",
+    *,
+    expected_deliverables: Sequence[str] = (),
+    initial_docx_paths: Sequence[str] = (),
 ) -> dict[str, Any]:
   """Runs non-destructive deterministic deliverable checks inside the container."""
-  del instruction
-  probe_script = (
-      "import ast, csv, io, json, pathlib, re, struct, zipfile, zlib\n"
-      "root = pathlib.Path('.').resolve()\n"
-      "checked, errors = [], []\n"
-      "ph_re = re.compile(r'\\b(?:TBD|TBA|XXX|TODO|FIXME)\\b|<\\s*fill\\b[^>]*>|(?:(?<!\\w)[+-])?\\b(?:NaN|nan|Inf|Infinity)\\b')\n"
-      "skip_re = re.compile(r'(?:^|/)(?:docs|archive|90_archive|superseded|_superseded)(?:/|$)', re.I)\n"
-      "def skip(p): return bool(skip_re.search(p.relative_to(root).as_posix()))\n"
-      "all_files = [p for p in sorted(root.rglob('*')) if p.is_file()]\n"
-      "for zp in [p for p in all_files if p.name.lower() == 'submission.zip']:\n"
-      "  checked.append(str(zp))\n"
-      "  sz = zp.stat().st_size\n"
-      "  if sz <= 0 or sz > 25*1024*1024: errors.append(f'{zp}: bad size {sz}')\n"
-      "  try:\n"
-      "    with zipfile.ZipFile(zp, 'r') as zf:\n"
-      "      bad = zf.testzip()\n"
-      "      if bad: errors.append(f'{zp}: corrupt member {bad}')\n"
-      "      files = [m for m in zf.namelist() if not m.endswith('/')]\n"
-      "      if not files or len(files) > 200: errors.append(f'{zp}: file count {len(files)}')\n"
-      "      for m in files:\n"
-      "        if '..' in pathlib.Path(m).parts or m.startswith('/') or '__MACOSX' in m or pathlib.Path(m).name.startswith('~$'):\n"
-      "          errors.append(f'{zp}: invalid/stray member {m}')\n"
-      "        low = m.lower()\n"
-      "        if low.endswith(('.json', '.csv', '.py', '.md')):\n"
-      "          raw = zf.read(m).decode('utf-8', 'replace')\n"
-      "          if low.endswith('.json'): json.loads(raw)\n"
-      "          elif low.endswith('.py'): ast.parse(raw, filename=m)\n"
-      "          if ph_re.search(raw): errors.append(f'{zp}:{m}: placeholder token found')\n"
-      "  except Exception as exc: errors.append(f'{zp}: {exc}')\n"
-      "for ifc in [p for p in all_files if p.suffix.lower() == '.ifc' and not skip(p)]:\n"
-      "  checked.append(str(ifc))\n"
-      "  txt = ifc.read_text('utf-8', 'replace')\n"
-      "  if 'ISO-10303-21;' not in txt or 'END-ISO-10303-21;' not in txt:\n"
-      "    errors.append(f'{ifc}: missing IFC STEP markers')\n"
-      "  try:\n"
-      "    import ifcopenshell, ifcopenshell.validate as iv\n"
-      "    lg = iv.json_logger(); iv.validate(ifcopenshell.open(str(ifc)), lg, express_rules=True)\n"
-      "    for s in getattr(lg, 'statements', [])[:5]: errors.append(f'{ifc}: express_rules: {s}')\n"
-      "  except ImportError: pass\n"
-      "  except Exception as exc: errors.append(f'{ifc}: ifcopenshell: {exc}')\n"
-      "for dxf in [p for p in all_files if p.suffix.lower() == '.dxf' and not skip(p)]:\n"
-      "  checked.append(str(dxf))\n"
-      "  txt = dxf.read_text('utf-8', 'replace')\n"
-      "  if 'ENTITIES' not in txt.upper(): errors.append(f'{dxf}: missing DXF ENTITIES section')\n"
-      "for stp in [p for p in all_files if p.suffix.lower() in ('.step', '.stp') and not skip(p)]:\n"
-      "  checked.append(str(stp))\n"
-      "  txt = stp.read_text('utf-8', 'replace')\n"
-      "  if 'ISO-10303-21;' not in txt or 'END-ISO-10303-21;' not in txt: errors.append(f'{stp}: missing STEP markers')\n"
-      "for fc in [p for p in all_files if p.suffix.lower() == '.fcstd' and not skip(p)]:\n"
-      "  checked.append(str(fc))\n"
-      "  try:\n"
-      "    with zipfile.ZipFile(fc, 'r') as zf:\n"
-      "      if 'Document.xml' not in zf.namelist(): errors.append(f'{fc}: missing Document.xml')\n"
-      "  except Exception as exc: errors.append(f'{fc}: {exc}')\n"
-      "for ply in [p for p in all_files if p.suffix.lower() == '.ply' and not skip(p)]:\n"
-      "  checked.append(str(ply))\n"
-      "  head = ply.read_text('utf-8', 'replace')[:4096]\n"
-      "  if not head.lstrip().startswith('ply') or 'end_header' not in head: errors.append(f'{ply}: invalid PLY header')\n"
-      "docx_out = [p for p in all_files if p.suffix.lower() == '.docx' and not p.name.startswith('~$') and not skip(p) and ('output/' in p.as_posix() or p.parent == root)]\n"
-      "for dp in docx_out:\n"
-      "  checked.append(str(dp))\n"
-      "  try:\n"
-      "    with zipfile.ZipFile(dp, 'r') as zf:\n"
-      "      if 'word/document.xml' not in zf.namelist(): errors.append(f'{dp}: missing word/document.xml')\n"
-      "  except Exception as exc: errors.append(f'{dp}: {exc}')\n"
-      "xlsx_out = [p for p in all_files if p.suffix.lower() == '.xlsx' and not p.name.startswith('~$') and not skip(p) and ('output/' in p.as_posix() or p.parent == root)]\n"
-      "for xp in xlsx_out:\n"
-      "  checked.append(str(xp))\n"
-      "  try:\n"
-      "    with zipfile.ZipFile(xp, 'r') as zf:\n"
-      "      if 'xl/workbook.xml' not in zf.namelist(): errors.append(f'{xp}: missing xl/workbook.xml')\n"
-      "      for nm in zf.namelist():\n"
-      "        if nm.startswith('xl/worksheets/') and nm.endswith('.xml'):\n"
-      "          xml_s = zf.read(nm).decode('utf-8', 'replace')\n"
-      "          for err_t in ('#REF!', '#DIV/0!', '#VALUE!', '#NAME?', '#N/A', '#NUM!'):\n"
-      "            if err_t in xml_s: errors.append(f'{xp}:{nm}: formula error {err_t}')\n"
-      "  except Exception as exc: errors.append(f'{xp}: {exc}')\n"
-      "png_out = [p for p in all_files if p.suffix.lower() == '.png' and not skip(p) and ('output/' in p.as_posix() or p.parent == root)]\n"
-      "for pp in png_out:\n"
-      "  checked.append(str(pp))\n"
-      "  raw = pp.read_bytes()\n"
-      "  if len(raw) < 33 or raw[:8] != b'\\x89PNG\\r\\n\\x1a\\n':\n"
-      "    errors.append(f'{pp}: invalid PNG signature')\n"
-      "    continue\n"
-      "  off, seen_ihdr, seen_idat, seen_iend, bad_crc = 8, False, False, False, False\n"
-      "  while off + 12 <= len(raw):\n"
-      "    ln, ctp = struct.unpack('>I4s', raw[off:off+8])\n"
-      "    if off + 12 + ln > len(raw): bad_crc = True; break\n"
-      "    cbody = raw[off+8:off+8+ln]\n"
-      "    cexp = struct.unpack('>I', raw[off+8+ln:off+12+ln])[0]\n"
-      "    if (zlib.crc32(ctp + cbody) & 0xffffffff) != cexp: bad_crc = True; break\n"
-      "    if off == 8 and ctp == b'IHDR' and ln == 13: seen_ihdr = True\n"
-      "    elif ctp == b'IDAT': seen_idat = True\n"
-      "    elif ctp == b'IEND': seen_iend = True; off += 12 + ln; break\n"
-      "    off += 12 + ln\n"
-      "  if bad_crc or not (seen_ihdr and seen_idat and seen_iend):\n"
-      "    errors.append(f'{pp}: invalid PNG chunk CRC or missing IHDR/IDAT/IEND')\n"
-      "fm = root / 'FINAL_MESSAGE.md'\n"
-      "if fm.exists():\n"
-      "  checked.append(str(fm))\n"
-      "  if ph_re.search(fm.read_text('utf-8', 'replace')): errors.append('FINAL_MESSAGE.md: placeholder token found')\n"
-      "print(json.dumps({'ok': not errors, 'checked': checked, 'errors': errors}))\n"
+  exp_list = _deduplicate_deliverable_paths(
+      expected_deliverables
+      or _extract_deliverable_paths(instruction, workdir=session.workdir),
+      workdir=session.workdir,
+  )
+  init_docx_list = [str(p) for p in initial_docx_paths if p]
+  probe_script = r"""
+import ast, csv, io, json, pathlib, re, shutil, struct, sys, zipfile, zlib
+import xml.etree.ElementTree as ET
+
+profile = sys.argv[1]
+expected = json.loads(sys.argv[2])
+initial_docx_set = set(json.loads(sys.argv[3])) if len(sys.argv) > 3 else set()
+root = pathlib.Path('.').resolve()
+checked, errors, warnings = [], [], []
+ph_re = re.compile(r'\b(?:TBD|TBA|XXX|TODO|FIXME)\b|<\s*fill\b[^>]*>|(?:(?<!\w)[+-])?\b(?:NaN|nan|Inf|Infinity)\b')
+skip_re = re.compile(r'(?:^|/)(?:docs|archive|90_archive|superseded|_superseded|artifact|artifacts|grader|graders)(?:/|$)', re.I)
+superseded_re = re.compile(r'\b(?:superseded|cancelled|canceled|obsolete|90_archive|withdrawn)\b', re.I)
+has_soffice = bool(shutil.which('soffice') or shutil.which('libreoffice'))
+
+def skip(p):
+    return bool(skip_re.search(p.relative_to(root).as_posix()))
+
+def audit_xlsx_bytes(raw, label):
+    xml_formula_count = 0
+    xml_uncached = []
+    try:
+        with zipfile.ZipFile(io.BytesIO(raw), 'r') as zf:
+            if zf.testzip() is not None:
+                errors.append(f'{label}: corrupt xlsx zip CRC')
+                return
+            if 'xl/workbook.xml' not in zf.namelist():
+                errors.append(f'{label}: missing xl/workbook.xml')
+                return
+            for nm in zf.namelist():
+                if nm.startswith('xl/worksheets/') and nm.endswith('.xml'):
+                    xml_s = zf.read(nm).decode('utf-8', 'replace')
+                    for err_t in ('#REF!', '#DIV/0!', '#VALUE!', '#NAME?', '#N/A', '#NUM!'):
+                        if err_t in xml_s:
+                            errors.append(f'{label}:{nm}: Excel formula error {err_t}')
+                    try:
+                        ws_root = ET.fromstring(xml_s)
+                        sheet_tag = pathlib.Path(nm).stem
+                        for cell in ws_root.iter():
+                            if cell.tag.endswith('}c') or cell.tag == 'c':
+                                has_f = False
+                                has_v = False
+                                for ch in cell:
+                                    if ch.tag.endswith('}f') or ch.tag == 'f':
+                                        has_f = True
+                                    elif (ch.tag.endswith('}v') or ch.tag == 'v') and (ch.text is not None and ch.text.strip() != ''):
+                                        has_v = True
+                                if has_f:
+                                    xml_formula_count += 1
+                                    if not has_v and len(xml_uncached) < 8:
+                                        xml_uncached.append(f"{sheet_tag}!{cell.attrib.get('r', '?')}")
+                    except Exception:
+                        pass
+    except Exception as exc:
+        errors.append(f'{label}: {exc}')
+        return
+    used_openpyxl = False
+    try:
+        import openpyxl
+        used_openpyxl = True
+        wb_f = openpyxl.load_workbook(io.BytesIO(raw), data_only=False)
+        wb_v = openpyxl.load_workbook(io.BytesIO(raw), data_only=True)
+        uncached = []
+        formula_count = 0
+        for sname in wb_f.sheetnames:
+            ws_f, ws_v = wb_f[sname], wb_v[sname]
+            for r_idx, row in enumerate(ws_f.iter_rows(values_only=False), start=1):
+                for c_idx, cell in enumerate(row, start=1):
+                    val = cell.value
+                    if isinstance(val, str) and val.startswith('='):
+                        formula_count += 1
+                        cached = ws_v.cell(row=r_idx, column=c_idx).value
+                        if cached is None and len(uncached) < 8:
+                            uncached.append(f'{sname}!{cell.coordinate}')
+        # P0-3: Audit .xlsx constraint registers (filename or sheet contains 'register'/'constraint')
+        audit_register_xlsx(wb_v, label)
+        wb_f.close()
+        wb_v.close()
+        if uncached:
+            recalc_hint = ' (run `soffice --headless --convert-to xlsx` to populate cached values)' if has_soffice else ' (populate cached values so data_only=True is non-None)'
+            errors.append(f'{label}: {len(uncached)}+ formula cell(s) have None cached value under openpyxl data_only=True: {uncached}{recalc_hint}')
+        elif formula_count == 0 and any(k in label.lower() for k in ('calc', 'sizing', 'schedule', 'model', 'study')):
+            warnings.append(f'{label}: workbook contains 0 Excel formulas (verify whether live formulas are required)')
+    except ImportError:
+        pass
+    except Exception as exc:
+        errors.append(f'{label}: openpyxl audit error: {exc}')
+    if not used_openpyxl:
+        audit_register_xlsx_xml(raw, label)
+        if xml_uncached:
+            recalc_hint = ' (run `soffice --headless --convert-to xlsx` to populate cached values)' if has_soffice else ' (populate cached values so data_only=True is non-None)'
+            errors.append(f'{label}: {len(xml_uncached)}+ formula cell(s) have None cached value under openpyxl data_only=True: {xml_uncached}{recalc_hint}')
+        elif xml_formula_count == 0 and any(k in label.lower() for k in ('calc', 'sizing', 'schedule', 'model', 'study')):
+            warnings.append(f'{label}: workbook contains 0 Excel formulas (verify whether live formulas are required)')
+
+excl_re = re.compile(r'\b(?:excluded|set[- ]aside|not governing|not applicable|replaced by|superseded by|historical only)\b', re.I)
+guide_bracket_re = re.compile(r'\[(?:insert|select|specify|delete|edit|optional|enter|tbd|tba|xxx|contractor|owner|engineer|designer|verify|fill|choose|coordinate|project)[^\]]{0,55}\]|_{4,}', re.I)
+DXF_INSUNITS_MAP = {
+    0: 'unitless', 1: 'inches', 2: 'feet', 3: 'miles',
+    4: 'mm', 5: 'cm', 6: 'meters', 7: 'km', 8: 'microinches',
+}
+dxf_digests = []
+
+def _audit_register_rows(rows, label):
+    non_empty = [r for r in rows if any(str(c).strip() for c in r)]
+    if len(non_empty) < 2:
+        errors.append(f'{label}: constraint register has fewer than 2 non-empty rows')
+        return
+    data_rows = non_empty[1:]
+    if len(data_rows) > 400:
+        warnings.append(f'{label}: register has {len(data_rows)} data rows (>400 hard grader scan limit)')
+    seen_rows = set()
+    dup_count = 0
+    sup_flagged = False
+    ph_flagged = False
+    for r_idx, row in enumerate(data_rows, start=2):
+        cells = [str(c).strip() for c in row]
+        joined = ' '.join(cells)
+        if not ph_flagged and ph_re.search(joined):
+            errors.append(f'{label}:R{r_idx}: placeholder/NaN token found in register row')
+            ph_flagged = True
+        norm_key = tuple(c.lower() for c in cells if c)
+        if norm_key in seen_rows:
+            dup_count += 1
+        elif norm_key:
+            seen_rows.add(norm_key)
+        if not sup_flagged and superseded_re.search(joined) and not excl_re.search(joined):
+            warnings.append(f'{label}:R{r_idx}: cites superseded/cancelled/archive doc without explicit exclusion marker')
+            sup_flagged = True
+    if dup_count > 0:
+        warnings.append(f'{label}: {dup_count} duplicate data row(s) detected in constraint register')
+
+def audit_register_xlsx(wb_v, label):
+    label_is_reg = ('register' in label.lower() or 'constraint' in label.lower())
+    for sname in wb_v.sheetnames:
+        if not (label_is_reg or 'register' in sname.lower() or 'constraint' in sname.lower()):
+            continue
+        ws = wb_v[sname]
+        rows = [[('' if v is None else str(v)) for v in row] for row in ws.iter_rows(values_only=True)]
+        _audit_register_rows(rows, f'{label}[{sname}]')
+
+def audit_register_xlsx_xml(raw, label):
+    if not ('register' in label.lower() or 'constraint' in label.lower()):
+        return
+    try:
+        with zipfile.ZipFile(io.BytesIO(raw), 'r') as zf:
+            shared = []
+            if 'xl/sharedStrings.xml' in zf.namelist():
+                ss_root = ET.fromstring(zf.read('xl/sharedStrings.xml'))
+                for si in ss_root.iter():
+                    if si.tag.endswith('}si') or si.tag == 'si':
+                        shared.append(''.join(si.itertext()))
+            for nm in sorted(zf.namelist()):
+                if not (nm.startswith('xl/worksheets/') and nm.endswith('.xml')):
+                    continue
+                ws_root = ET.fromstring(zf.read(nm))
+                rows = []
+                for row_el in ws_root.iter():
+                    if row_el.tag.endswith('}row') or row_el.tag == 'row':
+                        vals = []
+                        for c_el in row_el:
+                            if not (c_el.tag.endswith('}c') or c_el.tag == 'c'):
+                                continue
+                            ctype = c_el.attrib.get('t', '')
+                            txt = ''
+                            for ch in c_el:
+                                if ch.tag.endswith('}v') or ch.tag == 'v':
+                                    raw_v = ch.text or ''
+                                    if ctype == 's' and raw_v.isdigit() and int(raw_v) < len(shared):
+                                        txt = shared[int(raw_v)]
+                                    else:
+                                        txt = raw_v
+                                elif ch.tag.endswith('}is') or ch.tag == 'is':
+                                    txt = ''.join(ch.itertext())
+                            vals.append(txt)
+                        rows.append(vals)
+                if rows:
+                    _audit_register_rows(rows, f'{label}[{pathlib.Path(nm).stem}]')
+    except Exception:
+        pass
+
+def audit_register_csv(text, label):
+    try:
+        rows = list(csv.reader(text.splitlines()))
+        _audit_register_rows(rows, label)
+    except Exception as exc:
+        errors.append(f'{label}: invalid CSV: {exc}')
+
+def audit_dxf_text(txt, label):
+    up = txt.upper()
+    if 'SECTION' not in up or 'ENTITIES' not in up or 'EOF' not in up:
+        errors.append(f'{label}: invalid DXF structure (missing SECTION/ENTITIES/EOF)')
+        return
+    if re.search(r'(?<![A-Za-z0-9_])(?:NaN|Infinity|Inf)(?![A-Za-z0-9_])', txt, re.I):
+        errors.append(f'{label}: NaN/Inf coordinate detected in DXF')
+    # Parse $INSUNITS, per-layer TEXT/MTEXT counts, and closed vs open LWPOLYLINE counts
+    lines = [ln.strip() for ln in txt.splitlines()]
+    ins_code = None
+    in_entities = False
+    cur_ent = ''
+    cur_layer = '0'
+    cur_lw_flag = 0
+    text_by_layer = {}
+    text_ents = 0
+    lw_closed = 0
+    lw_open = 0
+
+    def _flush_ent():
+        nonlocal text_ents, lw_closed, lw_open
+        if cur_ent in ('TEXT', 'MTEXT'):
+            text_ents += 1
+            text_by_layer[cur_layer] = text_by_layer.get(cur_layer, 0) + 1
+        elif cur_ent == 'LWPOLYLINE':
+            if cur_lw_flag & 1:
+                lw_closed += 1
+            else:
+                lw_open += 1
+
+    i = 0
+    n_lines = len(lines)
+    while i + 1 < n_lines:
+        code, val = lines[i], lines[i + 1]
+        i += 2
+        if code == '9' and val.upper() == '$INSUNITS':
+            if i + 1 < n_lines and lines[i] == '70':
+                try:
+                    ins_code = int(lines[i + 1])
+                except ValueError:
+                    pass
+        elif code == '2' and val.upper() == 'ENTITIES':
+            in_entities = True
+            cur_ent = ''
+        elif in_entities and code == '0':
+            _flush_ent()
+            if val.upper() == 'ENDSEC':
+                in_entities = False
+                cur_ent = ''
+            else:
+                cur_ent = val.upper()
+                cur_layer = '0'
+                cur_lw_flag = 0
+        elif in_entities and cur_ent:
+            if code == '8':
+                cur_layer = val or '0'
+            elif code == '70' and cur_ent == 'LWPOLYLINE':
+                try:
+                    cur_lw_flag = int(val)
+                except ValueError:
+                    pass
+    _flush_ent()
+
+    ins_name = DXF_INSUNITS_MAP.get(ins_code, f'code_{ins_code}') if ins_code is not None else 'unset'
+    top_layers = dict(sorted(text_by_layer.items(), key=lambda kv: (-kv[1], kv[0]))[:6])
+    dxf_digests.append(
+        f'{label}: $INSUNITS={ins_code} ({ins_name}), TEXT/MTEXT={text_ents} (layers={top_layers}), '
+        f'LWPOLYLINE={lw_closed} closed / {lw_open} open'
+    )
+    if text_ents == 0:
+        warnings.append(f'{label}: DXF has 0 TEXT/MTEXT annotation entities ($INSUNITS={ins_code} [{ins_name}])')
+    elif text_ents < 3 and (any(k in label.lower() for k in ('plan', 'deck', 'diaphragm', 'layout', 'roof')) or (lw_closed + lw_open) >= 3):
+        warnings.append(f'{label}: plan DXF has only {text_ents} TEXT/MTEXT labels (<3; verify all zones/callouts are labeled; $INSUNITS={ins_code} [{ins_name}])')
+
+def _extract_source_text(p):
+    ext = p.suffix.lower()
+    if ext in ('.md', '.txt'):
+        raw = p.read_bytes()
+        return '' if b'\x00' in raw[:4096] else raw.decode('utf-8', 'replace')
+    if ext == '.docx' and not p.name.startswith('~$'):
+        try:
+            with zipfile.ZipFile(p, 'r') as zf:
+                return ' '.join(ET.fromstring(zf.read('word/document.xml')).itertext())
+        except Exception:
+            return ''
+    if ext == '.pdf':
+        try:
+            import fitz
+            d = fitz.open(str(p))
+            return '\n'.join(pg.get_text('text') or '' for pg in d)
+        except Exception:
+            pass
+        try:
+            import pypdf
+            r = pypdf.PdfReader(str(p))
+            return '\n'.join(pg.extract_text() or '' for pg in r.pages)
+        except Exception:
+            return ''
+    return ''
+
+all_files = [p for p in sorted(root.rglob('*')) if p.is_file() and not any(part.lower() in {'artifact', 'artifacts', 'grader', 'graders', '.git'} for part in p.relative_to(root).parts)]
+
+# P0-1: Real 16-word verbatim shingle index across ALL non-output/non-template source docs (.pdf/.docx/.md/.txt)
+source_shingles = {}
+if profile == 'design_package_zip':
+    shingle_roots = [(root, '')]
+    fs_sh = pathlib.Path('/filesystem')
+    if fs_sh.is_dir():
+        try:
+            if fs_sh.resolve() != root:
+                shingle_roots.append((fs_sh.resolve(), '/filesystem/'))
+        except Exception:
+            pass
+    for base_dir, pref in shingle_roots:
+        for sp in sorted(base_dir.rglob('*')):
+            if len(source_shingles) >= 250_000:
+                break
+            if not sp.is_file() or sp.suffix.lower() not in ('.pdf', '.docx', '.md', '.txt'):
+                continue
+            rel_s = sp.relative_to(base_dir).as_posix()
+            parts_low = [pt.lower() for pt in sp.relative_to(base_dir).parts]
+            if any(pt in {'artifact', 'artifacts', 'grader', 'graders', '.git', 'output', 'templates', 'template', '90_archive', 'archive'} for pt in parts_low):
+                continue
+            if sp.name.lower() in ('final_message.md', 'submission.zip') or sp.stat().st_size > 8 * 1024 * 1024:
+                continue
+            stxt = _extract_source_text(sp)
+            if not stxt:
+                continue
+            words = re.findall(r'[a-z0-9]+', stxt.lower())
+            src_label = pref + rel_s
+            for idx_w in range(max(0, len(words) - 15)):
+                sh = ' '.join(words[idx_w:idx_w + 16])
+                if sh not in source_shingles:
+                    source_shingles[sh] = src_label
+                if len(source_shingles) >= 250_000:
+                    break
+
+def check_shingles(text, label):
+    if not source_shingles or not text:
+        return
+    w = re.findall(r'[a-z0-9]+', text.lower())
+    for idx_w in range(max(0, len(w) - 15)):
+        sh = ' '.join(w[idx_w:idx_w + 16])
+        src_name = source_shingles.get(sh)
+        if src_name:
+            warnings.append(f"{label}: >=16-word verbatim quote overlap with {src_name}: '{sh[:160]}'")
+            return
+
+def audit_docx_bytes(raw, label):
+    try:
+        with zipfile.ZipFile(io.BytesIO(raw), 'r') as zf:
+            if zf.testzip() is not None:
+                errors.append(f'{label}: corrupt docx zip CRC')
+                return
+            if 'word/document.xml' not in zf.namelist():
+                errors.append(f'{label}: missing word/document.xml')
+                return
+            doc_txt = ' '.join(ET.fromstring(zf.read('word/document.xml')).itertext())
+            if ph_re.search(doc_txt):
+                errors.append(f'{label}: placeholder/NaN token found in docx text')
+            m_brk = guide_bracket_re.search(doc_txt)
+            if m_brk:
+                warnings.append(f"{label}: unedited guide-spec bracket/blank remnant found: '{m_brk.group(0)[:60]}'")
+            check_shingles(doc_txt, label)
+    except Exception as exc:
+        errors.append(f'{label}: invalid docx ({exc})')
+
+def audit_pdf_bytes(raw, label):
+    if not raw or not raw.startswith(b'%PDF-'):
+        errors.append(f'{label}: invalid PDF header (expected %PDF-)')
+        return
+    pdf_txt = ''
+    pages_n = None
+    try:
+        import fitz
+        d = fitz.open(stream=raw, filetype='pdf')
+        pages_n = len(d)
+        pdf_txt = '\n'.join(pg.get_text('text') or '' for pg in d)
+    except Exception:
+        try:
+            import pypdf
+            r = pypdf.PdfReader(io.BytesIO(raw))
+            pages_n = len(r.pages)
+            pdf_txt = '\n'.join(pg.extract_text() or '' for pg in r.pages)
+        except Exception:
+            pass
+    if pages_n is not None and pages_n == 0:
+        errors.append(f'{label}: PDF has 0 pages')
+    if pdf_txt and ph_re.search(pdf_txt):
+        errors.append(f'{label}: placeholder/NaN token found in PDF text')
+
+for zp in [p for p in all_files if p.name.lower() == 'submission.zip']:
+    checked.append(str(zp.relative_to(root)))
+    sz = zp.stat().st_size
+    if sz <= 0 or sz > 25 * 1024 * 1024:
+        errors.append(f'{zp.name}: bad size {sz}')
+    try:
+        with zipfile.ZipFile(zp, 'r') as zf:
+            bad = zf.testzip()
+            if bad:
+                errors.append(f'{zp.name}: corrupt member {bad}')
+            files = [m for m in zf.namelist() if not m.endswith('/')]
+            if not files or len(files) > 200:
+                errors.append(f'{zp.name}: file count {len(files)}')
+            for m in files:
+                if '..' in pathlib.Path(m).parts or m.startswith('/') or '__MACOSX' in m or pathlib.Path(m).name.startswith('~$'):
+                    errors.append(f'{zp.name}: invalid/stray member {m}')
+                low = m.lower()
+                if low.endswith('.xlsx'):
+                    audit_xlsx_bytes(zf.read(m), f'{zp.name}!{m}')
+                elif low.endswith('.docx'):
+                    audit_docx_bytes(zf.read(m), f'{zp.name}!{m}')
+                elif low.endswith('.pdf'):
+                    audit_pdf_bytes(zf.read(m), f'{zp.name}!{m}')
+                elif low.endswith('.dxf'):
+                    audit_dxf_text(zf.read(m).decode('utf-8', 'replace'), f'{zp.name}!{m}')
+                elif low.endswith(('.odt', '.ods', '.odp')):
+                    errors.append(f'{zp.name}!{m}: unsupported OpenDocument deliverable format (use .docx/.xlsx/.pptx/.pdf)')
+                elif low.endswith(('.json', '.csv', '.py', '.md')):
+                    raw = zf.read(m).decode('utf-8', 'replace')
+                    if low.endswith('.json'):
+                        json.loads(raw)
+                    elif low.endswith('.py'):
+                        ast.parse(raw, filename=m)
+                    elif low.endswith('.csv') and ('register' in low or 'constraint' in low):
+                        audit_register_csv(raw, f'{zp.name}!{m}')
+                    if ph_re.search(raw):
+                        errors.append(f'{zp.name}!{m}: placeholder/NaN token found')
+                    if low.endswith('.md'):
+                        check_shingles(raw, f'{zp.name}!{m}')
+    except Exception as exc:
+        errors.append(f'{zp.name}: {exc}')
+
+for ifc in [p for p in all_files if p.suffix.lower() == '.ifc' and not skip(p)]:
+    checked.append(str(ifc.relative_to(root)))
+    txt = ifc.read_text('utf-8', 'replace')
+    if 'ISO-10303-21;' not in txt or 'END-ISO-10303-21;' not in txt:
+        errors.append(f'{ifc.name}: missing IFC STEP markers')
+    try:
+        import ifcopenshell, ifcopenshell.validate as iv
+        m = ifcopenshell.open(str(ifc))
+        lg = iv.json_logger()
+        iv.validate(m, lg, express_rules=True)
+        for s in getattr(lg, 'statements', [])[:5]:
+            errors.append(f'{ifc.name}: express_rules: {s}')
+    except ImportError:
+        pass
+    except Exception as exc:
+        errors.append(f'{ifc.name}: ifcopenshell: {exc}')
+
+for dxf in [p for p in all_files if p.suffix.lower() == '.dxf' and not skip(p)]:
+    checked.append(str(dxf.relative_to(root)))
+    audit_dxf_text(dxf.read_text('utf-8', 'replace'), str(dxf.relative_to(root)))
+
+for stp in [p for p in all_files if p.suffix.lower() in ('.step', '.stp') and not skip(p)]:
+    checked.append(str(stp.relative_to(root)))
+    txt = stp.read_text('utf-8', 'replace')
+    if 'ISO-10303-21;' not in txt or 'END-ISO-10303-21;' not in txt:
+        errors.append(f'{stp.name}: missing STEP markers')
+
+for fc in [p for p in all_files if p.suffix.lower() == '.fcstd' and not skip(p)]:
+    checked.append(str(fc.relative_to(root)))
+    try:
+        with zipfile.ZipFile(fc, 'r') as zf:
+            if 'Document.xml' not in zf.namelist():
+                errors.append(f'{fc.name}: missing Document.xml')
+    except Exception as exc:
+        errors.append(f'{fc.name}: {exc}')
+
+for ply in [p for p in all_files if p.suffix.lower() == '.ply' and not skip(p)]:
+    checked.append(str(ply.relative_to(root)))
+    head = ply.read_text('utf-8', 'replace')[:4096]
+    if not head.lstrip().startswith('ply') or 'end_header' not in head:
+        errors.append(f'{ply.name}: invalid PLY header')
+
+docx_out = [
+    p for p in all_files
+    if p.suffix.lower() == '.docx' and not p.name.startswith('~$') and not skip(p)
+    and ('output/' in p.relative_to(root).as_posix() or p.relative_to(root).as_posix().startswith('files/') or p.parent == root)
+]
+fs_dir = pathlib.Path('/filesystem')
+if fs_dir.is_dir():
+    try:
+        for fp in sorted(fs_dir.rglob('*')):
+            if not fp.is_file() or fp.name.startswith('~$'):
+                continue
+            if fp.suffix.lower() == '.docx' and fp not in docx_out:
+                docx_out.append(fp)
+            elif fp.suffix.lower() in ('.odt', '.ods', '.odp'):
+                errors.append(f'{fp}: unsupported OpenDocument deliverable format {fp.suffix} (use .docx/.xlsx/.pptx/.pdf)')
+    except Exception:
+        pass
+
+def _disp_path(p):
+    try:
+        return str(p.relative_to(root))
+    except ValueError:
+        return str(p)
+
+# Flag unsupported OpenDocument deliverables (.odt/.ods/.odp) in output/, files/, root, or zip
+for odp in all_files:
+    if odp.suffix.lower() in ('.odt', '.ods', '.odp') and not skip(odp):
+        rel_o = odp.relative_to(root).as_posix()
+        if rel_o.startswith(('output/', 'files/')) or odp.parent == root:
+            errors.append(f'{rel_o}: unsupported OpenDocument deliverable format {odp.suffix} (use .docx/.xlsx/.pptx/.pdf)')
+
+new_docx_out = [p for p in docx_out if str(p.resolve()) not in initial_docx_set]
+if profile in ('mcp_world_env', 'rubric_audit_memo') and len(new_docx_out) > 1:
+    errors.append(f'single-docx parity violation: found {len(new_docx_out)} newly authored .docx deliverables ({[_disp_path(p) for p in new_docx_out]}); remove draft/backup .docx files (do NOT delete pre-existing input .docx files)')
+expected_abs_set = {
+    str((pathlib.Path(rel) if rel.startswith('/') else (root / rel)).resolve())
+    for rel in expected
+    if rel.lower().endswith('.docx')
+}
+docx_to_validate = list(new_docx_out)
+for dp in docx_out:
+    if dp not in docx_to_validate and str(dp.resolve()) in expected_abs_set:
+        docx_to_validate.append(dp)
+for dp in docx_to_validate:
+    checked.append(_disp_path(dp))
+    try:
+        with zipfile.ZipFile(dp, 'r') as zf:
+            if 'word/document.xml' not in zf.namelist():
+                errors.append(f'{dp.name}: missing word/document.xml')
+            else:
+                doc_txt = ' '.join(ET.fromstring(zf.read('word/document.xml')).itertext())
+                if ph_re.search(doc_txt):
+                    errors.append(f'{dp.name}: placeholder/NaN token found in docx text')
+    except Exception as exc:
+        errors.append(f'{dp.name}: {exc}')
+
+xlsx_out = [p for p in all_files if p.suffix.lower() == '.xlsx' and not p.name.startswith('~$') and not skip(p) and ('output/' in p.relative_to(root).as_posix() or p.relative_to(root).as_posix().startswith('files/') or p.parent == root)]
+for xp in xlsx_out:
+    checked.append(str(xp.relative_to(root)))
+    audit_xlsx_bytes(xp.read_bytes(), str(xp.relative_to(root)))
+
+# Build compact cross-document quantitative digest for the fresh-context verifier
+quant_digest = list(dxf_digests[:6])
+for jp in [p for p in all_files if p.suffix.lower() == '.json' and not skip(p) and (p.relative_to(root).as_posix().startswith(('output/', 'files/')) or p.parent == root)][:6]:
+    try:
+        obj = json.loads(jp.read_text('utf-8', 'replace'))
+        if isinstance(obj, dict):
+            scalars = {k: v for k, v in obj.items() if isinstance(v, (int, float, str, bool))}
+            if scalars:
+                quant_digest.append(f"{jp.relative_to(root)}: {json.dumps(scalars)[:260]}")
+    except Exception:
+        pass
+for cp in [p for p in all_files if p.suffix.lower() == '.csv' and not skip(p) and (p.relative_to(root).as_posix().startswith(('output/', 'files/')) or p.parent == root)][:6]:
+    try:
+        rows = list(csv.reader(cp.read_text('utf-8', 'replace').splitlines()))
+        if rows:
+            quant_digest.append(f"{cp.relative_to(root)}: {max(0, len(rows)-1)} data rows; header={rows[0][:8]}; last={rows[-1][:8]}")
+    except Exception:
+        pass
+for xp in xlsx_out[:4]:
+    try:
+        import openpyxl
+        wb_d = openpyxl.load_workbook(str(xp), read_only=True, data_only=True)
+        quant_digest.append(f"{xp.relative_to(root)}: sheets={wb_d.sheetnames[:8]}")
+        wb_d.close()
+    except Exception:
+        pass
+
+png_out = [p for p in all_files if p.suffix.lower() == '.png' and not skip(p) and ('output/' in p.relative_to(root).as_posix() or p.parent == root)]
+for pp in png_out:
+    checked.append(str(pp.relative_to(root)))
+    raw = pp.read_bytes()
+    if len(raw) < 33 or raw[:8] != b'\x89PNG\r\n\x1a\n':
+        errors.append(f'{pp.name}: invalid PNG signature')
+        continue
+    off, seen_ihdr, seen_idat, seen_iend, bad_crc = 8, False, False, False, False
+    while off + 12 <= len(raw):
+        ln, ctp = struct.unpack('>I4s', raw[off:off+8])
+        if off + 12 + ln > len(raw):
+            bad_crc = True
+            break
+        cbody = raw[off+8:off+8+ln]
+        cexp = struct.unpack('>I', raw[off+8+ln:off+12+ln])[0]
+        if (zlib.crc32(ctp + cbody) & 0xffffffff) != cexp:
+            bad_crc = True
+            break
+        if off == 8 and ctp == b'IHDR' and ln == 13:
+            seen_ihdr = True
+        elif ctp == b'IDAT':
+            seen_idat = True
+        elif ctp == b'IEND':
+            seen_iend = True
+            off += 12 + ln
+            break
+        off += 12 + ln
+    if bad_crc or not (seen_ihdr and seen_idat and seen_iend):
+        errors.append(f'{pp.name}: invalid PNG chunk CRC or missing IHDR/IDAT/IEND')
+
+fm = root / 'FINAL_MESSAGE.md'
+if fm.exists():
+    checked.append('FINAL_MESSAGE.md')
+    if ph_re.search(fm.read_text('utf-8', 'replace')):
+        errors.append('FINAL_MESSAGE.md: placeholder/NaN token found')
+
+missing_expected = []
+for rel in expected:
+    if rel.startswith(('output/', 'files/', '/filesystem/', '/app/')) or rel in ('submission.zip', 'FINAL_MESSAGE.md'):
+        p = pathlib.Path(rel) if rel.startswith('/') else (root / rel)
+        if not p.is_file() or p.stat().st_size == 0:
+            missing_expected.append(rel)
+
+print(json.dumps({
+    'ok': not errors and not missing_expected,
+    'checked': checked,
+    'missing_expected': missing_expected,
+    'errors': errors,
+    'warnings': warnings,
+    'quant_digest': quant_digest[:12],
+    'has_soffice': has_soffice,
+}))
+"""
+  b64_probe = base64.b64encode(probe_script.encode("utf-8")).decode("ascii")
+  cmd = (
+      f"python3 -c \"import base64,sys; exec(base64.b64decode('{b64_probe}').decode())\" "
+      f"{shlex.quote(profile)} {shlex.quote(json.dumps(exp_list))} "
+      f"{shlex.quote(json.dumps(init_docx_list))}"
   )
   try:
-    res = await session.exec(
-        f"python3 -c {shlex.quote(probe_script)}",
-        timeout_sec=30,
-    )
+    res = await session.exec(cmd, timeout_sec=45)
     out = (res.get("output") or "").strip().splitlines()
     for line in reversed(out):
       line = line.strip()
@@ -2404,24 +4491,36 @@ async def run_programmatic_verification(
         parsed = json.loads(line)
         if isinstance(parsed, dict) and "ok" in parsed:
           errs = list(parsed.get("errors") or [])
+          missing = list(parsed.get("missing_expected") or [])
+          for m in missing:
+            errs.append(f"missing or empty expected deliverable: {m}")
+          warns = list(parsed.get("warnings") or [])
           checked = list(parsed.get("checked") or [])
+          qdigest = list(parsed.get("quant_digest") or [])
           summary = (
               f"profile={profile}; checked={len(checked)} deliverables; "
-              + ("ALL_OK" if parsed["ok"] else "ERRORS: " + "; ".join(errs[:10]))
+              + ("ALL_OK" if not errs else "ERRORS: " + "; ".join(errs[:12]))
           )
+          if warns:
+            summary += " | WARNINGS: " + "; ".join(warns[:6])
           await session.log(
               json.dumps({
                   "event": "deliverable_checks",
                   "profile": profile,
-                  "ok": bool(parsed["ok"]),
+                  "ok": not errs,
                   "checked_count": len(checked),
                   "error_count": len(errs),
+                  "warning_count": len(warns),
               })
           )
           return {
-              "ok": bool(parsed["ok"]),
+              "ok": not errs,
               "checked": checked,
+              "missing_expected": missing,
               "errors": errs,
+              "warnings": warns,
+              "quant_digest": qdigest,
+              "has_soffice": bool(parsed.get("has_soffice")),
               "summary": summary,
           }
   except Exception:  # pylint: disable=broad-exception-caught
@@ -2429,7 +4528,11 @@ async def run_programmatic_verification(
   return {
       "ok": True,
       "checked": [],
+      "missing_expected": [],
       "errors": [],
+      "warnings": [],
+      "quant_digest": [],
+      "has_soffice": False,
       "summary": f"profile={profile}; container probe skipped or non-JSON",
   }
 
@@ -2439,12 +4542,12 @@ async def _cleanup_task_background_processes(session: taskbridge.Session) -> Non
   with contextlib.suppress(Exception):
     await session.exec(
         "pkill -P $$ >/dev/null 2>&1 || true",
-        timeout_sec=10,
+        timeout_sec=2,
     )
 
 
 async def solve(session: taskbridge.Session) -> str:
-  """Solves a task via multi-role LLM orchestration or offline deterministic mode."""
+  """Solves a task via Turn-0 Auto-Intake + Planner -> Worker -> Adversarial Verifier."""
   if not is_llm_configured():
     return await _solve_offline_deterministic(session)
 
@@ -2457,22 +4560,39 @@ async def solve(session: taskbridge.Session) -> str:
     return 0.0 if total is None else total * share
 
   task = session.instruction
-  profile = classify_task_profile(task, mcp_servers=session.mcp_servers)
+  # Turn-0 Auto-Intake + resilient container capability probe
+  intake, caps = await asyncio.gather(
+      turn0_auto_intake(session, mcp),
+      _probe_container_cad_fem_capabilities(session),
+  )
+  profile = classify_task_profile(
+      task,
+      workspace_files=intake.workspace_files,
+      mcp_servers=session.mcp_servers,
+  )
   guidance = PROFILE_GUIDANCE.get(profile, PROFILE_GUIDANCE["design_package_zip"])
-  caps = await _probe_container_cad_fem_capabilities(session)
-  cap_line = _lazy_mod("harbor_tools").format_toolchain_summary(caps)
+  cap_line = _format_toolchain_summary(caps)
+  dm_tools = _load_dm_solver_tools()
+  c_kernel_ok = False
+  with contextlib.suppress(Exception):
+    c_kernel_ok = bool(_lazy_mod("pele_aither").is_c_kernel_available())
   await session.log(
       json.dumps({
           "event": "task_profile",
           "profile": profile,
           "mcp_servers": len(session.mcp_servers),
+          "dm_solvers": len(dm_tools),
+          "chunks_indexed": intake.chunks_indexed,
+          "c_mlp_kernel": c_kernel_ok,
           "has_freecad": caps.get("has_freecad", False),
           "has_fem": caps.get("has_fem", False),
           "has_gdal": caps.get("has_gdal", False),
           "has_ocr": caps.get("has_ocr", False),
+          "has_libreoffice": caps.get("has_libreoffice", False),
       })
   )
 
+  was_cancelled = False
   try:
     planner = RoleAgent(
         session,
@@ -2482,14 +4602,31 @@ async def solve(session: taskbridge.Session) -> str:
         mcp=mcp,
         mcp_tools=mcp_tools,
         mcp_prompt=mcp_prompt,
+        doc_index=intake.doc_index,
+        task_profile=profile,
+        expected_deliverables=intake.deliverable_paths,
+        initial_docx_paths=intake.initial_docx_paths,
+        dm_tools=[],
     )
     planner.init_messages(
         PLANNER_PROMPT,
-        task,
+        f"{task}\n\n{intake.pinned_contract}",
         profile_guidance=f"{guidance['planner']}\n\n{cap_line}",
+        hard_constraints=intake.hard_constraints,
+        deliverable_checklist=intake.deliverable_paths,
     )
     plan = await planner.run(until=until(1.0 - PLAN_SHARE))
     await session.log(f"plan: {plan[:1000]}")
+
+    # Merge any newly discovered deliverable paths/constraints from Planner into pinned P2 contract
+    merged_delivs = _deduplicate_deliverable_paths(
+        intake.deliverable_paths
+        + _extract_deliverable_paths(plan, workdir=session.workdir),
+        workdir=session.workdir,
+    )
+    merged_cons = list(
+        dict.fromkeys(intake.hard_constraints + _extract_hard_constraints(plan))
+    )[:24]
 
     worker = RoleAgent(
         session,
@@ -2499,23 +4636,53 @@ async def solve(session: taskbridge.Session) -> str:
         mcp=mcp,
         mcp_tools=mcp_tools,
         mcp_prompt=mcp_prompt,
+        doc_index=intake.doc_index,
+        task_profile=profile,
+        expected_deliverables=merged_delivs,
+        initial_docx_paths=intake.initial_docx_paths,
+        dm_tools=dm_tools,
     )
     worker.init_messages(
         WORKER_PROMPT,
-        f"{task}\n\n## Engineering Plan\n{plan}",
+        f"{task}\n\n{intake.pinned_contract}\n\n## Engineering Plan\n{plan}",
         profile_guidance=f"{guidance['worker']}\n\n{cap_line}",
+        hard_constraints=merged_cons,
+        deliverable_checklist=merged_delivs,
     )
     summary = await worker.run(until=until(CHECK_SHARE), final=True)
 
-    for _ in range(MAX_FIX_ROUNDS):
+    max_fix_rounds = max(1, int(os.environ.get("PELE_MAX_FIX_ROUNDS", str(MAX_FIX_ROUNDS))))
+    for _ in range(max_fix_rounds):
       left = session.time_left()
       if left is not None and left < MIN_STEP_SEC:
         break
-      prog = await run_programmatic_verification(session, profile, task)
+      prog = await run_programmatic_verification(
+          session,
+          profile,
+          task,
+          expected_deliverables=merged_delivs,
+          initial_docx_paths=intake.initial_docx_paths,
+      )
       review = (
           f"## Task\n{task}\n\n## Plan\n{plan}\n\n"
-          f"## Programmatic Deliverable Pre-Check\n{prog['summary']}\n\n"
-          f"## Engineer's Deliverable Summary\n{summary}"
+          f"## Programmatic Deliverable Pre-Check\n{prog['summary']}\n"
+          + (
+              "\n### Programmatic Errors\n" + "\n".join(f"- {e}" for e in prog["errors"])
+              if prog["errors"]
+              else ""
+          )
+          + (
+              "\n### Programmatic Warnings\n" + "\n".join(f"- {w}" for w in prog.get("warnings") or [])
+              if prog.get("warnings")
+              else ""
+          )
+          + (
+              "\n### Extracted Quantitative Summary\n"
+              + "\n".join(f"- {q}" for q in prog.get("quant_digest") or [])
+              if prog.get("quant_digest")
+              else ""
+          )
+          + f"\n\n## Engineer's Deliverable Summary\n{summary}"
       )
       check = RoleAgent(
           session,
@@ -2525,9 +4692,18 @@ async def solve(session: taskbridge.Session) -> str:
           mcp=mcp,
           mcp_tools=mcp_tools,
           mcp_prompt=mcp_prompt,
+          doc_index=intake.doc_index,
+          task_profile=profile,
+          expected_deliverables=merged_delivs,
+          initial_docx_paths=intake.initial_docx_paths,
+          dm_tools=dm_tools,
       )
       check.init_messages(
-          VERIFIER_PROMPT, review, profile_guidance=guidance["verifier"]
+          VERIFIER_PROMPT,
+          review,
+          profile_guidance=guidance["verifier"],
+          hard_constraints=merged_cons,
+          deliverable_checklist=merged_delivs,
       )
       ver_until = (
           0.0
@@ -2542,13 +4718,20 @@ async def solve(session: taskbridge.Session) -> str:
       if not verdict_clean:
         verdict = (
             "Verifier returned an empty response (timeout or token cap); "
-            "re-run deterministic deliverable, register, and constraint checks "
-            "and ensure all gaps are resolved."
+            "re-run deterministic deliverable, register, Excel cached-value, "
+            "and constraint checks and ensure all gaps are resolved."
         )
       elif verdict_clean == "PASS" and not prog["ok"]:
         verdict = (
             "Programmatic deliverable check found errors:\n"
             + "\n".join(prog["errors"])
+        )
+      elif not prog["ok"]:
+        verdict = (
+            "Programmatic deliverable check errors:\n"
+            + "\n".join(f"- {e}" for e in prog["errors"])
+            + "\n\nIndependent verifier gaps:\n"
+            + verdict
         )
 
       left_after = session.time_left()
@@ -2562,14 +4745,18 @@ async def solve(session: taskbridge.Session) -> str:
       worker.messages.append({
           "role": "user",
           "content": (
-              "An independent verifier checked your deliverables and found "
-              f"these gaps:\n{verdict}\n\nFix them, recompute G=1 verification "
-              "checks, and reply with your updated summary."
+              "An independent adversarial verifier checked your deliverables and found "
+              f"these gaps:\n{verdict}\n\nFix every gap, run `verify_deliverables` "
+              "to confirm G=1 and clean cached values/formats, and reply with your updated summary."
           ),
       })
       summary = await worker.run(until=repair_until, final=True) or summary
     return summary or session.final_message
+  except taskbridge.Cancelled:
+    was_cancelled = True
+    return session.final_message or "Task cancelled at time limit; partial deliverables synced on disk."
   finally:
-    await _cleanup_task_background_processes(session)
+    if not was_cancelled:
+      await _cleanup_task_background_processes(session)
     with contextlib.suppress(Exception):
       await client.close()
