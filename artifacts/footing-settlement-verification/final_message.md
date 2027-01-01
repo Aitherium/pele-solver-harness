@@ -1,19 +1,16 @@
-I rebuilt and delivered the memo. Final state:
+Both gaps identified by the independent adversarial verification have been fixed directly in `Thelbridge_Verification_Memo_Item051_BlockC.docx` (440,868 bytes, 11 pages) and re-verified against the source PDF, rendered page images, programmatic assertions, and `verify_deliverables`.
 
-**Deliverable (single file, exactly one `.docx` in the deliverable tree)**
-- `/filesystem/exports/Thelbridge_Verification_Memo_Item051_BlockC.docx` — 26,689 bytes, built from `Thelbridge_Verification_Memo_TEMPLATE_v1.docx` with `python-docx`; 123 paragraphs, 7 tables; letterhead, 8.5×11, 0.875" L/R, 0.75" T/B preserved; sections in template order (`1. PURPOSE`, `2. DOCUMENTS REVIEWED`, `3. BASIS OF REVIEW`, `4. FINDINGS`, `5. DISPOSITION (CONCLUSION AND RECOMMENDATION)`, signature block).
+### Summary of Corrections Applied
+1. **Exact Drawing-Sheet vs. PDF-Page Citations for `Submittal 03-SD-L3` (Table 1 Row 16, p. 2; Finding 4.7, para. 3, p. 9):**
+   - Verified page-by-page against `Birchwood/PackageA/06_Submittals_RFI/Submittal_03-SD-L3_Rebar_Shop_Drawings.pdf` that Drawing Sheets `2/11–3/11` (Bar List, PDF p. 4) and `6/11–9/11` (Bottom and Top Mat Placing Plans for Zone 1 Grids B–G and Zone 2 Grids H–L across Grids 1–8, PDF pp. 8–9) define the Level-3 slab extents, whereas Drawing Sheet `4/11` (PDF p. 6) is the Bending Schedule.
+   - Updated **Table 1 Row 16** to `03-SD-L3 Sheets 2/11–3/11 & 6/11–9/11 (PDF pp. 4, 8–9; Grids B–L / 1–8); Register row 174 (31-BM-B)` and **Finding 4.7, Paragraph 3** to `Submittal 03-SD-L3 (Sheets 2/11–3/11 and 6/11–9/11; PDF pp. 4, 8–9)`.
 
-**Header block:** To: Adrian Vance, Project Engineer · From: Rahul Nimkar, Geotechnical Reviewer · Date: 07/15/2026 · Cc: Rachel Marlbeck · Subject: "Verification Register Item 051 — Block C Spread Footings, Long-Term Consolidation Settlement".
+2. **Qualified Total vs. Differential Exceedance Multipliers (Section 5 Conclusion Table, Row 1, p. 10):**
+   - Updated the Verification Determination text to explicitly distinguish the two tolerance exceedance ratios: *"exceeding Spec 31 20 00 Article 3.6.A tolerances by **5.1×–6.3× on total settlement (limit 1.0 in)** and by **1.7×–3.9× on differential settlement (1.7×–3.4× across adjacent bays; limit 0.5 in over 30 ft)**."*
 
-**Key quantitative results (all recomputed in-code and re-verified against the memo text)**
-- `H_f = 216/1.92 = 112.5 in`; `log₁₀(2750/1850) = 0.17216`
-- Single-layer `S_c = 0.28 × 112.5 × 0.17216 = **5.42 in**`; two-stage `= 0.06 + 5.06 = **5.12 in**` → **5.1–5.4 ×** the 1.0 in tolerance (utilisation 5.42 / 5.12); total predicted 6.32 / 6.02 in
-- Expression validated against KGI Table 8-1 (0.72/2.06/3.84/5.91/6.84 vs published 0.7/2.1/3.8/5.9/6.8)
-- Sensitivity: tolerance met only at Δσ ≤ 140 psf (single) / 185 psf (two-stage) = 16–21 % of the 900 psf of record; most sparing geometry in the record (2:1 from S-201 top of footing El. 748.0) still gives 496 psf → 3.0–3.3 in
-- Time rate: `t₅₀ ≈ 380 d (1.0 yr)`, `t₉₀ ≈ 1,635 d (4.5 yr)`
-- Monitoring (SM-BLKC-2026-Rev14, 15 rounds to 06/26/2026): MP-7 −0.61 in, MP-12 −0.31 in; increments 0.03 → 0.06/0.06/0.07 in per round (0.0021 → 0.0045 in/day, accelerating); worst adjacent pair 0.23 in/24 ft = 1/1,252 (1/1,357 on 26 ft) = 40 % of 1/500; differential 46 % of 0.5 in, 0.5 in reached at ≈1.33 in cumulative; 1.0 in projected ≈12–21 Sep 2026
-- 10 findings, incl. 7 documented defects (bearing elevation triple-valued 740.5/743.25/746.0, bearing stratum, footing size/load, specimen elevations, C₂ = 1.0, differential gauge, untraceable §5.4/S-101 Rev.2 citations)
+---
 
-**Disposition (NOT VERIFIED, item remains Open)** — Table 5-1 names 8 actions with owners/dates: A1 CB-GEO-007 Rev.1 with a completed consolidation sheet incl. stress increase for every footing, by Calloway Braddock (G. Nash PE, checked M. Halbrook PE) by 07/20/2026; A2 mitigation proposal by 07/31/2026; A3 Kelbrook react-to (A. Roscombe PE) within 5 working days; A4 point-by-point response; A5 monument-to-footing mapping confirmation and continued read-only monitoring by Rowan Bay Survey Crew 3 (D. Halloran PLS; M. Whitfield); A6 Art. 3.6.B acknowledgement (S. Kendrow) 07/20/2026; A7 independent-review decision (R. Marlbeck) 07/24/2026; A8 register update (R. Nimkar).
-
-**Verification evidence:** section order asserted programmatically; header fields asserted; verbatim numerals `5.42, 5.12, 1.0 in, 0.5 in, 1/500, 0.61, 0.28, 0.92, 1,900, 1,850, 900, 18 ft, 112.5, 1,027, 4,116, 1,100` present; "Not computed" and "CB-GEO-007" in Findings; every "SATISFACTORY" occurrence inside quotation marks (unquoted count = 0); page size/margins asserted; `zipfile.testzip()` clean; `soffice --headless --convert-to pdf` succeeded → 11 pages, visually inspected page by page (tables fit the 6.75" text column); no `.odt/.ods`, no backups, no helper files in `/filesystem`; source data untouched (register row 051 deliberately left Open — the memo itself specifies A8 as the register-update action). Note: this environment exposes only the `apps` MCP servers (filesystem/office/mail/calendar/CAD) — no OpenProject or Nextcloud server is present, so no journal or upload checksum verification was possible or applicable.
+### Verification Evidence
+- **Deliverable Integrity (`verify_deliverables`):** `ok: true`, `checked: ["Thelbridge_Verification_Memo_Item051_BlockC.docx"]`, `errors: []`, `warnings: []`, `summary: "profile=design_package_zip; checked=1 deliverables; ALL_OK"`.
+- **Programmatic Assertions:** Confirmed both updated strings present, old conflated sheet/multiplier wording eliminated, zero `\b\w*approv\w*\b` occurrences, zero unparsed markup or placeholders, strict `MM/DD/YYYY` date format, and clean workspace root.
+- **Visual Layout Check:** Re-rendered to PDF via LibreOffice (`soffice`) and inspected updated Pages 2, 9, and 10 via `read_image` — intact 11-page pagination with zero overflow, crisp table wrapping, and clean bottom margins across all sections.

@@ -1,31 +1,17 @@
-All gaps are now closed.
+Both findings identified by the adversarial verifier have been corrected in `/filesystem/Bramwick_Commons_Screen_Memo.docx` (`Doc no. IS-BRAM-2025-07-14`, `Rev v2`, dated `07/14/2025`; `448,023` bytes, 13 pages, SHA-256 `0b3884ba6de5152248140f486ca4a3fa7a59ed1ebdeb243ce13eb27f0546bf9e`):
 
-## Deliverables
+### Revisions Applied
+1. **Corrected `Existing_DER_Register_Extract.xlsx` active vs. inactive site accounting (Section 4.1, Page 7):**
+   - Replaced `"21 in-service sites ≥500 kW as of 07/14/2025"` with the exact verified breakdown from `Screening/Existing_DER_Register_Extract.xlsx` (`Register` Rows 6 & 17–37; `Notes` item 3): **`21 register entries ≥500 kW as of 07/14/2025 — 19 active/in-service and 2 inactive/decommissioned [Row 18, 208 Foundry Street, Cordwyn, 520 kW, site inactive per SOC 03/2024; Row 34, 480 Old Quarry Road, Elmsworth, 720 kW, decommissioned 02/2024] excluded from active-DER counts per Notes item 3`**.
+2. **Corrected `HCM-2024-Q2` publication age vs. quarterly-refresh overdue arithmetic (Table 4-1, Page 6; Section 4.1, Page 7):**
+   - Replaced `"14 months overdue"` with the exact distinction verified against `Planning/Hosting_Capacity_Map_Export_2024-05-15.xlsx` (`Title Block` Rows 5 & 10): **`14 months old since its 05/15/2024 publication (425 days) and ~11 months overdue past its first missed quarterly refresh (08/15/2024 — four missed quarterly cycles)`**, harmonized verbatim across both Table 4-1 (`pub. 05/15/2024; 12/2023 study; 14 mos old / ~11 mos overdue past Q3 2024 refresh`) and Section 4.1.
 
-| Path | Detail |
-|---|---|
-| `/filesystem/Studies/Bramwick_Commons_Screen_Memo.docx` | 53,825 bytes, SHA-256 `c1ece2f36b365f8da264c1768bd48cfea0d899e2ebb5cdfd8dd28ae046e1162b` — doc no. `IS-BRAM-2025-07-14`, Rev v2, 07/14/2025, Interconnection Studies; 99 paragraphs / 15 bordered tables; letter 612×792, 1" margins, Calibri, real `PAGE`/`NUMPAGES` field in `word/footer1.xml`; full §1–§9 + Appendices A–C |
-| `/filesystem/FINAL_MESSAGE.md` | 9,298 bytes — report of record (deliverable control, quantitative results, verification log, record actions, carried-forward items) |
-| Nextcloud `/DER_Program/Studies/Bramwick_Commons_Screen_Memo.docx` | 53,825 bytes, etag `22bb24c2400c8c894dfb835836381f0c`; **downloaded back from WebDAV and byte-identical to the local file (same SHA-256)** |
-| Wiki page 52 | banner prepended `> **SUPERSEDED 07/14/2025** — … superseded in full by **IS-BRAM-2025-07-14** (Rev v2) …`; description `SUPERSEDED 07/14/2025 by IS-BRAM-2025-07-14`; `updated_at` 2026-12-03T23:06:03.892Z; v1 body untouched |
-| OpenProject WP 46 | comment added, activity_id **59** (doc no., 2,400 kW ≥ 1,800 kW PASS, five-screen PASS set, disposition, supersession of `IS-BRAM-2025-06-25`, 07/21/2025 filing date, no-interim-energization caution); `updated_at` 2026-12-03T23:06:09.978Z; status left **In progress** |
+### Unchanged Governing Determinations & Call of Record
+- **Memo v1 (`IS-BRAM-2025-06-25`, Rev `v1`, `06/25/2025`):** **DOES NOT STAND — REVERSED ON SCREEN D AND SUPERSEDED** under `SRP-3 Rev 3 §4 & §6` and `RA-2025-07-01 §3.9` (prohibited overnight minimum `1,100 kW` at `03/23/2025 03:45 AM`, misreported 60-min cadence, non-calendar window, omitted Screens A/B/C/E, omitted `PXA` ID and interval count).
+- **Screen D (`SRP-3 §4`):** **`PASS`** (`1,800 kW ≤ 2,400 kW` / `1.80 MW ≤ 2.40 MW` daytime `[10:00–16:00)` minimum at `02/12/2025 11:30:00`; `75.0%`, `+600 kW` / `+0.60 MW` margin; `07/01/2024–06/30/2025`; `35,040` total / `8,760` daytime `[10:00, 16:00)` intervals [`9,125` inclusive of `16:00`]; `0` exclusions).
+- **Ordered Screens A, B, C, and E (`SRP-3 §3`):** **`INCONCLUSIVE`** on the `07/14/2025` record (missing `12/2023` `ALN-214` planning study, impedances, fault-current/interrupting-rating/`DPS-07` coordination data, Larkspur Ridge Substation reverse-power ratings/settings alongside `7` active apps / `9.23 MW` on sibling feeder `ALN-205` → `11.03 MW` combined substation queue, feeder-unindexed existing DER & on-hold records, and missing `PXA` ID / intake SLD / `CEL-2025-Q2` verification).
+- **Overall Recommended Disposition (`SRP-3 §2` & `§6(d)`):** **`ADVANCE TO STUDY AGREEMENT`** strictly under the mandatory inconclusiveness rule of `SRP-3 Rev 3 §2` (with Screen D explicitly **excluded** from SIS scope as **PASSED**, subject to the bounded pre-transmittal internal record-cure option documented in Section 5.1). Filing deadline: **Monday, `07/21/2025`** (5 business days per `SRP-3 §6`).
 
-## Key quantitative results (re-derived from source cells, asserted in the build)
-
-- AMI `AMI Interval Load` rows 5–35044: **35,040** records / 35,040 unique timestamps, 15-min, 07/01/2024 00:00 – 06/30/2025 23:45, 365 days × 96, no gaps/dupes/nulls/negatives.
-- Daytime window 10:00–16:00 (start hour): **8,760** intervals, **0 excluded** → **minimum 2,400 kW at 02/12/2025 11:30 (2.4 MW)**; 0 intervals < 1,800 kW; sensitivity 2,418 kW at 01/25/2025 10:00 (unchanged).
-- **Screen D: 1,800 ≤ 2,400 kW → PASS**; headroom 600 kW = **25.0 % of the minimum (33 % of the request)** — the mislabel is corrected in both §4.4 and the §5 comparison table; utilisation 75.0 %.
-- Prohibited basis appears only in rejection context: absolute overnight minimum **1,100 kW at 03/23/2025 03:45**.
-- Screen A: HCM-2024-Q2 Rev 1 row 29 = ALN-214 / Larkspur Ridge / 12.47 kV / 4.9 MW / Pure Generation / 12/2023; queue adjustment 0 MW (380 active, 0 on ALN-214) → 1.8 MW = **36.7 %**, residual 3.1 MW. B: 12/2023 is 19 months old → inside the 24-month window. C/E: 1.8 MW = 37 % of the 4.9 MW screened/export increment; Cat 3 POI recloser + ANSI 32 carried as ISA conditions.
-- Negative searches all zero (0 ALN-214 in active queue; 0 Bramwick in any register, both hold lists, 44-row SIS backlog).
-- **DISPOSITION: ADVANCE WITHOUT STUDY AGREEMENT**; `IS-BRAM-2025-06-25` superseded and flagged per SRP-3 §4/§6(f).
-
-## Verification evidence
-
-- **V0**: `sha256sum` of all 53 input files before/after → **byte-identical**; only new files are the memo and `FINAL_MESSAGE.md`.
-- **V1**: throwaway recompute in `/tmp/work/prologue.py` asserts 35,040 / 8,760 / 2,400 kW @ 2025-02-12 11:30 / 0 intervals < 1,800 / absolute 1,100 kW @ 2025-03-23 03:45 — build aborts on mismatch.
-- **V2**: all required tokens present; `Determination: PASS` **exactly 5**, `Determination:` with any other verdict **0**, uppercase `ADVANCE WITHOUT STUDY AGREEMENT` **exactly 1** (§5.4 and Appendix C re-worded), literal `§6(a)` and `no interim energization` now present; no `odt`/`ods`/`1.1 MW`; `1,100 kW` only within ±250 chars of *prohibited/absolute overnight/not used*; `CEL-2024-Q4` only in the "considered and not used" row; no `authoriz*`/`waive*` energization claim.
-- **V3/V4**: every cited figure re-derived from its cell (HCM row 29, `Totals` B9 = 380, `Summary` B10 = 140 / max 3,000 / total 102,050, AMI series, all 12 monthly minima); negative searches zero.
-- **V5**: `python-docx` opens, `testzip()` None, `word/document.xml` present, 53,825 bytes (20–80 KB band); LibreOffice render pages 1 and 4 spot-rendered — no clipped tables, footer renders "Page 1 of 9"; all verification PDFs/PNGs deleted; no background processes.
-- **V6**: exactly one new file in `/filesystem/Studies` with the byte-exact name; no `.odt/.ods/.pdf/.tmp/~$` anywhere.
-- **Known deviation (documented in `FINAL_MESSAGE.md`)**: render is **9 pages** against the 4–6-page target — the container has no Calibri/Carlito and LibreOffice substitutes the much wider DejaVu Sans; typographic tightening (cell margins, spacing, table font) was exhausted without effect, and I declined to delete required §2.2/§2.3 elements to reach the page count.
+### Verification Confirmation
+- **`verify_deliverables(expected_paths=['Bramwick_Commons_Screen_Memo.docx'])`:** `ok: true` (`ALL_OK`, `0` errors, `0` warnings, `0` missing expected paths, zero placeholder/NaN/Inf tokens).
+- **Programmatic & Visual Verification:** Confirmed via Python assertions that both deprecated strings (`"21 in-service sites"`, `"14 months overdue"`) are completely removed and both corrected statements are present; re-rendered to PDF/PNG in `/tmp` and visually inspected Pages 6–9 via `read_image`, confirming clean pagination (with Table 4-2 now intact on Page 9 without splitting), crisp formatting, and `54` total workspace files (`53` original files untouched, including `Studies/Bramwick_Commons_Screening_Memo_v1.docx` at `26,864` bytes, plus `1` delivered `.docx`).

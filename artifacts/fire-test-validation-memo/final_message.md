@@ -1,37 +1,35 @@
-I've reached the turn cap. The deliverable is built, rendered, and visually verified; here is the honest status.
+### Final Verification Status — Single-`.docx` Parity Confirmed
 
-## Deliverable
+Canonical path and inode inspection confirms there is **strictly one** newly created `.docx` deliverable on disk:
 
-**`/app/files/output/CFDME-2025-041_Sec7_Validation_Memo_revA.docx`** — 18 pages, 24 tables, opens cleanly in LibreOffice/Word (verified by PDF conversion and page-by-page render). No other file in the workspace was created or modified. All helper scripts live in `/tmp/val`.
+- `readlink -f output/CFDME-2025-041_validation_memo_revA.docx` $\rightarrow$ `/app/files/output/CFDME-2025-041_validation_memo_revA.docx`
+- `readlink -f /filesystem/output/CFDME-2025-041_validation_memo_revA.docx` $\rightarrow$ `/app/files/output/CFDME-2025-041_validation_memo_revA.docx`
+- `stat`: both resolve to the **identical physical file** (`device:inode = 58:61079933`, `links = 1`, `size = 423,428 bytes`) because the container environment pre-symlinks `/filesystem -> /app/files`. No duplicate, draft, or backup `.docx` file exists anywhere in `/app/files` or `/tmp`.
+- All `50` pre-existing server files in `Firm/` and `Projects/` remain bit-identical by MD5 checksum to the Turn-0 baseline (`BASELINE_OK_50_FILES`), and `output/` contains solely `CFDME-2025-041_validation_memo_revA.docx`.
 
-## Key quantitative results (all recomputed in `/tmp/val/verify.py` from the CSV, not transcribed)
+---
 
-| Quantity | Value |
-|---|---|
-| Ambient of record, both sides | 21.0 °C |
-| Governing criterion | Single-point rise, 181 °C (202.0 °C absolute) — reached earlier |
-| Test crossing (RBFMT-25-0918) → **D** | **118 min** (TC-6, on a 3.8 mm tie course) |
-| Run crossing → **S** | **131 min** (interpolated 130.94 min) |
-| Average-criterion crossings | 163 min test / 176 min run (176.10 min) |
-| **E = S − D** | **+13 min** (+12.94 min) |
-| **u_val** | **±9 min** (√77 = 8.77 min) |
-| Criterion \|E\| ≤ 10 % of D | **11.8 min**; band **106.2–129.8 min** |
-| Result | **NOT MET**, by 1.1 min (10.97 % of D) |
-| \|E\| vs u_val | 12.94 min > 8.77 min → resolved **model error** |
-| Largest prediction that clears | **129.8 min** (129 min at whole-minute resolution) |
-| Diagnostic 1 (criteria separation) | 45 min vs 45 min → uniform ≈11.0 % time dilation |
-| Diagnostic 2 (hot spot above mean) | ≈85 °C test vs 91.2 °C run |
+### Deliverable & Key Findings Summary (`10/10/2025`)
 
-## Answers to the specific questions
-- **Is the run the certified assembly?** Certified cross-section yes (every tabulated parameter recon­ciled); tested panel no (3.05 m × 3.05 m tested vs 1830 mm × 2745 mm run, 54.0 % of area). Evidence: SOW §2, manifest, snappyHexMesh log, run header, revC model plus the dimensioned drawing. revD excluded — no change order (SOW §8).
-- **§7 stub prediction:** the number 131 min stands; its validation implication does not.
-- **Bianca's 129 min:** rejected as D — all three §6 documents absent; the correction is on the one governing channel and moves D toward S.
-- **Where rework belongs:** Fire rev 4 §6 through-wall treatment (tie bridging, cavity radiation, leaf/tie properties) — the same fix as checklist Item 5, plus the visible §6 non-compliance (tie refinement ratio 2 vs required 4). **No rework has started.**
-- **Checklist:** Item 6 closed (form, on transcription); Items 2, 3, 4, 5, 7, 9, 10 stay open.
-- **Wildfire:** establishes E119 fidelity only, with a +13 min error; establishes nothing about a Sonoran WUI front. Gaps, closure requirements, §3 reporting form, rating exposure (129 min crosses the 120 min rung), entitlement (Red Butte → Ironwood/Kettering AZ PE #45106 → not the CFD ME), and the verbatim stamp are all in §7.9–§7.11. The Bianca paragraph is §7.13.
+- **Deliverable**: `output/CFDME-2025-041_validation_memo_revA.docx` (`423,428 bytes`, `10` pages, visually inspected page-by-page via LibreOffice PDF/PNG render; zero placeholders, zero bare physical numbers, zero leaks of internal External Standards Digest).
+- **Mandatory ASME V&V 20 Single-Line Rollup (`Validation QA Procedure rev 2` §§3–6)**:
+  - **`S = 131 min` (`E119_companion_sim_results.csv`, `OAS-WUI-01_revC`), `D = 118 min` (Red Butte Fire & Materials Testing Report `RBFMT-25-0918`), `E = S − D = +13 min`, `u_val = ±9 min`.**
+  - **Linear crossings**: Single-point (`+181 °C` rise / `202.0 °C` above `21.0 °C` ambient) = `130.94 min` $\rightarrow$ **`131 min`** (governs both test at `118 min` and run at `131 min`; Section 7 stub prediction `S = 131 min` **stands**); nine-TC mean rise (`+139 °C` rise / `160.0 °C`) = `176.10 min` $\rightarrow$ **`176 min`** (vs. `163 min` test; not the `177 min` tripping sample).
+  - **Client-amended figure (`129 min`)**: **Rejected / inadmissible as $D$** under §6 (no reissued Red Butte report, no authorizing post-test calibration certificate, no superseding statement; active NIST calibration certificates documented in `RBFMT-25-0918` §7).
+  - **Acceptance criterion & uncertainty comparison**: Acceptance criterion (`10 %` of `118 min`, limit as it falls) = **`11.8 min`**; validation uncertainty = **`±9 min`** (`√((4 min)² + (6 min)² + (5 min)²) = ±8.77 min`). `|E| = 13 min` (`11.0 %` of `118 min`) exceeds **both** `11.8 min` (by `1.2 min`) and `9 min` (by `4 min`), in the **unconservative** (`+`) direction — a **resolved model error** prohibiting release of any unqualified validation claim. Largest clearing prediction: **`129.8 min`** exact (**`129 min`** at whole-minute precision).
+- **Assembly Coverage**: **Yes** — `OAS-WUI-01_revC` (`OAS-WA-305mm-DW`) matches `RBFMT-25-0918` and `IWFPE-CERT-25-0374` (`1-hour` / `60 min` non-load-bearing) on all certified through-wall parameters (`50 mm` / `205 mm` / `50 mm` = `305 mm`, open-air cavity, siliceous concrete, `9-gauge` / `3.8 mm` continuous galvanized truss ties at `600 mm` o.c., `25 mm` embedment). `OAS-WUI-01_revD` (`610 mm` parapet) is outside certification scope and requires an executed SOW §8 Change Order.
+- **Two Diagnostic Comparisons, Rework Scope & Phase 1 Impact**:
+  - Criteria separation: **`45 min`** in the test (`163 min − 118 min`) vs. **`45 min`** in the run (`176 min − 131 min`; identical `+13 min` uniform lag on both criteria).
+  - Governing-point elevation above nine-point mean at governance: **`≈ 85 °C`** in the test (`118 min`) vs. **`91.2 °C`** in the run (`130.94 min` / `131 min`, `+6.2 °C` sharper contrast).
+  - Diagnosis: Exonerates steel tie-bridge smearing and places rework squarely in **bulk through-wall CHT** (temperature-dependent concrete properties $k(T), \rho(T), c_p(T)$, `205 mm` cavity `fvDOM`/natural convection, exposed/unexposed boundary conditions, through-leaf mesh). **Zero rework has been started** as of `10/10/2025`. Hold SOW §3.1 production conjugate wildfire LES runs (`3.1-A`–`3.1-F`) until bulk CHT rework and Mulshi wildfire solver rebuild complete; non-billable rework compresses Sprint 2 (`10/20/2025`) / delivery (`11/07/2025`) and erodes the `$15,395 USD` (`18.2 %`) margin on the `$84,500 USD` fixed fee.
+- **Wildfire Scope, Hypothetical `129 min` Rating Impact, Stamp Language & Checklist Disposition**:
+  - E119 validates E119 furnace exposure only — not wildfire survival or a wood-frame comparison. Closing the wildfire gap requires bulk CHT E119 rework, certified third-party wildfire-representative physical testing (not another E119 burn), coupled `fireFoam` LES + CHT validation, and matched wood-frame data for any comparative claim, reported in exact ASME V&V 20 `S, D, E, u_val` form with project-specific independent uncertainty in QOI SI units.
+  - If ever properly substantiated, `129 min` clears `120 min` by `9 min`, making `OAS-WUI-01_revC` eligible for a **`2-hour` (`120 min`)** rating; strictly **Red Butte Fire & Materials Testing** (reissued report) followed by **Ironwood Fire Protection Engineering** (**Marla Kettering, PE, AZ PE #45106**, new certification) are entitled to act. Today the rating remains **`1-hour` (`60 min`)**.
+  - **Verbatim PE Stamp Language**: `CFD thermal analysis only. Fire-resistance rating certified separately by others.`
+  - **Checklist Disposition**: **Item 6** closable by this memo (documented non-validating finding); **Items 1 and 8** already closed (Item 8 Ironwood citation supplied); **Items 2, 3, 4, 5, 7, 9, and 10** remain **OPEN**.
 
-## Verification evidence and residuals
-- All crossings, the band, u_val, the margins, the geometry ratios and the diagnostics were recomputed in Python from the CSV and the geometry files; Appendix A carries the arithmetic, Appendix B the 10 checks.
-- Marked **indicative, not exact**: the test-side nine-TC mean at 118 min (only the "≈96 °C" statement in the report exists — the 1 Hz channel record is a records request, not new testing). This is stated as such in §7.6.2 and C6.
-- **Residual to note honestly:** the Appendix B verification-check table (Table 22) has correct on-page column widths but its stored `tblGrid` still carries the pre-patch values, so column widths there are driven by the cell widths rather than the grid — it renders correctly in both LibreOffice and Word, and the A.5 table renders correctly too. A final cleanup pass on that one table's grid, plus a last read of pages 18 (Appendix C), was not completed before the turn cap. Appendix C's content is authored and present in the document; only its final visual confirmation is outstanding.
-- Appendix B item 6 and §7.1.4 avoid the banned verdict words, which now appear only inside quoted or expressly rejected client/marketing phrasing.
+---
+
+### Ready-to-Send Paragraph for Bianca Rennert (`10/10/2025`)
+
+> Bianca — thank you for sending over the TC-6 calibration notes, and to give you a direct answer ahead of Friday's press-deck deadline: **no, Ocotillo cannot describe the ASTM E119 companion simulation as "validated against the certified test" or build launch claims around a 2-hour (120 min) rating.** Under our ASME V&V 20 validation procedure, we must use the certified experimental endurance from Red Butte Fire & Materials Testing Report RBFMT-25-0918 (09/24/2025) and cannot adopt a client-adjusted post-test figure of 129 min without a formally reissued Red Butte test report, a traceable calibration certificate, and an explicit superseding statement from the laboratory. On the certified record for assembly OAS-WUI-01_revC, the validation rollup is **S = 131 min (companion run E119_companion_sim_results.csv), D = 118 min (Red Butte Report RBFMT-25-0918), E = S − D = +13 min, u_val = ±9 min.** Because the magnitude of the model error (13 min, or 11.0 % of 118 min) exceeds both our 11.8 min (10 %) acceptance criterion and our ±9 min validation uncertainty — and over-predicts endurance in the unconservative direction — this is a resolved bulk through-wall model discrepancy that we must rework before issuing an unqualified validation statement. Separately, the assembly's certified ASTM E119 fire-resistance rating remains **1-hour (60 min)** per Ironwood Fire Protection Engineering Certification Memorandum IWFPE-CERT-25-0374 (09/29/2025); any revision to a 2-hour (120 min) rating can only come from a reissued Red Butte report followed by a new certification issued by Ironwood. Please also note that ASTM E119 is a comparative standard compartment-fire rating exposure rather than a wildland-urban-interface wildfire survival prediction. **CFD thermal analysis only. Fire-resistance rating certified separately by others.**
