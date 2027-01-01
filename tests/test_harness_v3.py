@@ -1266,7 +1266,7 @@ def test_v321_zip_member_bare_filename_filtering_and_verifier_contract_audit():
   )
   assert no_zip == ["report.docx", "calc.xlsx", "FINAL_MESSAGE.md"]
 
-  assert "DELIVERABLE-CONTRACT SPOT-CHECK" in harness.VERIFIER_PROMPT
+  assert "PRIMARY-SOURCE CLAUSE" in harness.VERIFIER_PROMPT
   assert "pre-issuance vs post-issuance" in harness.VERIFIER_PROMPT
   # v3.2.2 exhaustive discrete Top-5 & knife-edge interior feasibility audit rules
   dp_worker = harness.PROFILE_GUIDANCE["design_package_zip"]["worker"]
@@ -1422,6 +1422,127 @@ def test_v33_shingles_zip_docx_pdf_xlsx_register_dxf_insunits_and_intake(tmp_pat
   assert "RASTER DRAWING TAKEOFF GATE" in dp_w
   assert "EQUILIBRIUM & MONOTONICITY GATE" in dp_w
   assert "MCP PAGINATION COMPLETENESS RULE" in mcp_w
+
+
+def test_v34_register_recall_uncovered_sources_profile_precedence_and_tight_margin(tmp_path):
+  """Verifies all #148/#149 PELE Harness v3.4 upgrades (P0-1 through P1-5)."""
+  import io as _io
+  import sys as _sys
+  import openpyxl
+  import harness
+
+  # --- P0-2a: classify_task_profile precedence (MCP server + .dxf -> mcp_world_env, NOT design_package_zip!) ---
+  prof_mcp_dxf = harness.classify_task_profile(
+      "Review the vendor submittal drawing plan.dxf and respond via memo.",
+      workspace_files=["drawings/site_plan.dxf", "submittal.pdf"],
+      mcp_servers=[{"name": "apps", "url": "http://127.0.0.1:8000/mcp/"}],
+  )
+  assert prof_mcp_dxf == "mcp_world_env"
+
+  # Explicit submission.zip still classifies as design_package_zip even if MCP present
+  prof_explicit_zip = harness.classify_task_profile(
+      "Package deliverables into output/submission.zip.",
+      workspace_files=["drawings/plan.dxf"],
+      mcp_servers=[{"name": "apps", "url": "http://127.0.0.1:8000/mcp/"}],
+  )
+  assert prof_explicit_zip == "design_package_zip"
+
+  # --- P0-2b: Exclude pre-existing input files from deliverable_paths unless modify-verb present ---
+  delivs_read = harness._extract_deliverable_paths(
+      "Inspect 2025-07-14_Active_Queue_Report.xlsx and write /filesystem/Response_Memo.docx.",
+      workdir="/filesystem",
+      existing_files=["inputs/2025-07-14_Active_Queue_Report.xlsx"],
+  )
+  assert delivs_read == ["/filesystem/Response_Memo.docx"]
+
+  delivs_edit = harness._extract_deliverable_paths(
+      "Update and revise 2025-07-14_Active_Queue_Report.xlsx directly.",
+      workdir="/filesystem",
+      existing_files=["2025-07-14_Active_Queue_Report.xlsx"],
+  )
+  assert "2025-07-14_Active_Queue_Report.xlsx" in delivs_edit
+
+  # --- P0-1 & P0-3: Programmatic register_low_recall (<80), register_uncovered_sources, tight_margin_risk (<0.5%) ---
+  (tmp_path / "criteria").mkdir()
+  (tmp_path / "criteria" / "ASCE_7_Criteria.pdf").write_bytes(b"%PDF-1.4\n%%EOF\n")
+  (tmp_path / "criteria" / "Addendum_02_Seismic.md").write_text("Seismic load factor >= 1.4.\n", encoding="utf-8")
+  (tmp_path / "criteria" / "RFI_07_Deck_Spacing.txt").write_text("Max weld spacing 12 in.\n", encoding="utf-8")
+  (tmp_path / "90_archive").mkdir()
+  (tmp_path / "90_archive" / "Old_Superseded_Spec.pdf").write_bytes(b"%PDF-1.4\n%%EOF\n")
+
+  out_dir = tmp_path / "output"
+  out_dir.mkdir()
+
+  # Register with only 2 rows citing ONLY ASCE_7_Criteria (omits Addendum_02_Seismic & RFI_07_Deck_Spacing!)
+  wb = openpyxl.Workbook()
+  ws = wb.active
+  ws.title = "Constraint_Register"
+  ws.append(["ID", "Source", "Requirement"])
+  ws.append(["C-01", "ASCE_7_Criteria.pdf", "Wind uplift pressure <= 45 psf"])
+  ws.append(["C-02", "ASCE_7_Criteria.pdf", "Deflection <= L/240"])
+  reg_buf = _io.BytesIO()
+  wb.save(reg_buf)
+
+  # design_basis.md reporting a 0.12% knife-edge safety margin (< 0.5%!)
+  basis_md = (
+      "# Design Basis\n"
+      "Selected option yields 12,584 kgal/yr vs 12,600 kgal/yr cap "
+      "(relative margin 0.0012, i.e., 0.12% below limit).\n"
+  )
+  with zipfile.ZipFile(out_dir / "submission.zip", "w") as zf:
+    zf.writestr("constraint_register.xlsx", reg_buf.getvalue())
+    zf.writestr("design_basis.md", basis_md)
+
+  venv_bin = str(Path(_sys.executable).parent)
+
+  class _VenvExecSession(LocalExecSession):
+    async def exec(self, command: str, timeout_sec: int = 120) -> dict:
+      env = dict(os.environ)
+      env["PATH"] = f"{venv_bin}:{env.get('PATH', '')}"
+      proc = subprocess.run(
+          ["bash", "-c", command],
+          cwd=self.workdir,
+          env=env,
+          capture_output=True,
+          text=True,
+          timeout=timeout_sec,
+          check=False,
+      )
+      return {
+          "exit_code": proc.returncode,
+          "output": f"{proc.stdout}{proc.stderr}",
+          "timed_out": False,
+          "truncated": False,
+      }
+
+  sess = _VenvExecSession(tmp_path, instruction="Deliver output/submission.zip")
+  rep = asyncio.run(
+      harness.run_programmatic_verification(
+          sess,
+          "design_package_zip",
+          sess.instruction,
+          expected_deliverables=["output/submission.zip"],
+      )
+  )
+  warns_blob = "\n".join(rep["warnings"])
+  assert "register_low_recall:" in warns_blob
+  assert "register_uncovered_sources:" in warns_blob
+  assert "criteria/Addendum_02_Seismic.md" in warns_blob
+  assert "criteria/RFI_07_Deck_Spacing.txt" in warns_blob
+  # Archived/superseded doc must NOT be flagged as an uncovered governing source
+  assert "Old_Superseded_Spec.pdf" not in warns_blob
+  assert "tight_margin_risk:" in warns_blob
+  assert "0.12%" in warns_blob
+
+  # --- P0-3, P1-4, P1-5: Prompt guardrails verified ---
+  assert "MULTI-STAGE & EQUIPMENT/METALLURGY PROTECTION GATE" in harness.PROFILE_GUIDANCE["design_package_zip"]["worker"]
+  assert "1:1 CODE-TO-REGISTER ATOMIC TRACEABILITY" in harness.PROFILE_GUIDANCE["design_package_zip"]["worker"]
+  for prof in ("mcp_world_env", "rubric_audit_memo"):
+    assert "AS-BUILT PHYSICAL REALITY CHECK" in harness.PROFILE_GUIDANCE[prof]["worker"]
+    assert "EVIDENTIARY DISCIPLINE (WITHHOLD UNVERIFIED COMMITMENTS)" in harness.PROFILE_GUIDANCE[prof]["worker"]
+  assert "SCHEMA EMPTY-STATE & CONDITIONAL-BRANCH SPOT-CHECK" in harness.VERIFIER_PROMPT
+  assert "INDEPENDENTLY for EVERY sub-package/item" in harness.VERIFIER_PROMPT
+
 
 
 

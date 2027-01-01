@@ -180,12 +180,13 @@ PROFILE_GUIDANCE: dict[str, dict[str, str]] = {
             "- INTERIOR-FEASIBILITY & KNIFE-EDGE MARGIN RULE (prevents G=0 boundary cliffs): Flag ANY hard constraint (<= cap or >= floor) with < 1.0% safety margin as a HIGH-RISK BOUNDARY. Whenever the #1 candidate sits within < 1.0% of any hard cap/floor, verify the exact governing physics equation with zero simplifying approximations AND inspect the next strictly-interior candidate (>= 1.0% safety margin) — a tiny overrun triggers G=0 (forfeiting 0.60 pts) whereas an interior compliant optimum preserves G=1.\n"
             "- RASTER DRAWING TAKEOFF GATE: For dense raster/PDF drawing symbol takeoffs, inspect the legend and high-DPI `read_image(..., crop=...)` tiles visually AND render numbered detection overlays to `/tmp/overlay.png` and verify them via `read_image` before finalizing device/symbol counts.\n"
             "- EQUILIBRIUM & MONOTONICITY GATE: Validate custom FEM/structural/hydraulic scripts against any published worked example (< 1%), enforce global equilibrium (sum(F)=0, sum(M)=0), verify physical monotonicity (e.g., adding load or torsion cannot reduce peak demand), and cross-check with `dm_solve_*` where applicable.\n"
-            "- Enforce register hygiene: 1 requirement per row, zero empty/placeholder tokens, zero superseded-document citations as governing authority.\n"
+            "- MULTI-STAGE & EQUIPMENT/METALLURGY PROTECTION GATE: For multi-stage commissioning/process/flushing plans, independently verify hydraulics, pressure ratings, chemistry/pH bands, and material-leaching/effluent limits at EVERY stage — specifically including when bypassed equipment returns to the flow path at final fill/turnover.\n"
+            "- 1:1 CODE-TO-REGISTER ATOMIC TRACEABILITY (prevents G=0 register forfeit): Every governing numeric limit, code factor, load case, spacing, material prohibition, RFI/addendum override, and drawing note implemented in calculation/design scripts MUST have its own atomic row in the constraint register (1 requirement/clause per row; never merge multiple constraints into one row; target complete atomic coverage up to ~350 clean rows while maintaining 100% precision and zero superseded citations).\n"
             "- Respect exact workbook rules (live '=' formulas when required vs stored numeric values when formulas are disallowed, always recalculated via LibreOffice `soffice` so `data_only=True` cached values are populated), DXF TEXT/MTEXT rules, and original paraphrased prose (<16-word overlap).\n"
             "- EXPLICIT DESIGN-BASIS CLARITY: In `design_basis.md` (and primary technical memos), include a dedicated 'Governing Criteria, Discrepancy Resolutions & Key Design Decisions' section stating each governing code/edition/rule, rejected superseded alternative, discrete convention (numbering/naming/layer rules), and final computed value in explicit, self-contained prose sentences (with exact clause & value) so any reviewer can verify and quote the basis verbatim."
         ),
         "verifier": (
-            "Verify archive limits (<=25 MB, <=200 files, zipfile.testzip, clean root), register precision & zero superseded citations, Excel formula vs stored-value contracts (data_only=True cached values non-None), DXF TEXT/MTEXT entities, zero placeholders (TBD/TBA/XXX/TODO/NaN/Inf), >=16-word verbatim quote absence, exhaustive discrete top-5 candidate & objective-equation verification (never trusting pruned hand selection), knife-edge interior feasibility (re-check any hard constraint with < 1.0% margin using exact unsimplified physics and inspect the next strictly-interior candidate), primary-source clause spot-check on discrete conventions, and explicit self-contained 'Governing Criteria, Discrepancy Resolutions & Key Design Decisions' statements in design_basis.md."
+            "Verify archive limits (<=25 MB, <=200 files, zipfile.testzip, clean root), 1:1 code-to-register atomic traceability & completeness (confirm zero omitted governing source docs/addenda/RFIs/drawings and zero superseded citations; flag registers with <80 rows on multi-doc packages for missing clauses), Excel formula vs stored-value contracts (data_only=True cached values non-None), DXF TEXT/MTEXT entities, zero placeholders (TBD/TBA/XXX/TODO/NaN/Inf), >=16-word verbatim quote absence, exhaustive discrete top-5 candidate & objective-equation verification (never trusting pruned hand selection), knife-edge interior feasibility (re-check any hard constraint with < 1.0% margin or tight_margin_risk warning using exact unsimplified physics and inspect the next strictly-interior candidate), multi-stage equipment/metallurgy/effluent checks at every stage including final fill/turnover, primary-source clause spot-check on discrete conventions, and explicit self-contained 'Governing Criteria, Discrepancy Resolutions & Key Design Decisions' statements in design_basis.md."
         ),
     },
     "mcp_world_env": {
@@ -199,30 +200,34 @@ PROFILE_GUIDANCE: dict[str, dict[str, str]] = {
             "MCP World-Environment Workflow:\n"
             "- Exhaustively query every distinct live MCP app (mail, calendar, wiki, OpenProject, Nextcloud, PDFs, spreadsheets, CAD) once before drafting conclusions; do not repeatedly re-poll apps confirmed empty.\n"
             "- MCP PAGINATION COMPLETENESS RULE: Always drain paginated MCP list/search endpoints (`offset`/`page`/`next_cursor` loop until exhausted) and cross-check live MCP records against `/filesystem` `.eml`/`.pdf`/`.xlsx` files before issuing any go/no-go determination.\n"
-            "- NEGATIVE-RECORD & LEGAL-AUTHORIZATION FINDINGS: Whenever exhaustive search of workspace files and MCP apps finds NO easement, license, permit, executed agreement, waiver, or agency coordination/approval record authorizing a proposed routing, discharge, or modification, STATE THAT ABSENCE EXPLICITLY in the memo (never leave missing legal/regulatory authority implicit).\n"
-            "- END-TO-END PHYSICAL & CONTROL-BYPASS CONSEQUENCES: Explicitly trace whether any emergency, overflow, contingency, or backfeed path bypasses primary controls, protection, or metering and discharges/energizes uncontrolled or additive to normal metered paths.\n"
+            "- AS-BUILT PHYSICAL REALITY CHECK: Never carry forward a submittal/vendor's assumed load case, elevation, groundwater level, or support geometry without verifying it against the actual current/as-built site & structural geometry (completed basements, drained volumes, existing phases); explicitly reject physically inapplicable assumptions.\n"
+            "- EVIDENTIARY DISCIPLINE (WITHHOLD UNVERIFIED COMMITMENTS): When governing system/model state is stale, incomplete, or owned by another group, explicitly WITHHOLD confirmation and condition any external sizing/feasibility reliance on that group's updated assessment — never publish an unverified interim capacity/feasibility figure as confirmed.\n"
+            "- NEGATIVE-RECORD & LEGAL-AUTHORIZATION FINDINGS: Whenever exhaustive search of workspace files and MCP apps finds NO easement, license, permit, executed agreement, waiver, or agency coordination/approval record authorizing a proposed routing, discharge, or modification, STATE THAT ABSENCE EXPLICITLY covering ALL impacted corridors (both private parcels AND public rights-of-way/curb/gutter/agency facilities; never leave missing legal/regulatory authority implicit).\n"
+            "- END-TO-END PHYSICAL & CONTROL-BYPASS CONSEQUENCES & MASTER-STUDY TRANSFER: Explicitly trace whether any emergency, overflow, contingency, or backfeed path bypasses primary controls, protection, or metering and discharges/energizes uncontrolled or additive to normal metered paths; reproduce all governing master-study numbers required for revised drawings/notes verbatim.\n"
             "- Produce EXACTLY ONE newly created target .docx at the requested path — never leave backup, draft, or v1 .docx files in the deliverable tree, and NEVER delete pre-existing project input .docx files.\n"
             "- Verify FINAL_MESSAGE.md completeness and confirm live OpenProject journals/WPs and Nextcloud file uploads/checksums match the delivered .docx via MCP before finishing."
         ),
         "verifier": (
-            "Verify exact single newly delivered target .docx readability (zero duplicate/draft/backup deliverable .docx files; pre-existing input .docx files untouched), FINAL_MESSAGE.md accuracy, zero placeholders, explicit statement of any negative-record/legal-authorization absences and physical control-bypass consequences, and live MCP state parity (OpenProject work packages/journals and Nextcloud uploaded file match)."
+            "Verify exact single newly delivered target .docx readability (zero duplicate/draft/backup deliverable .docx files; pre-existing input .docx files untouched), FINAL_MESSAGE.md accuracy, zero placeholders, as-built physical reality check against current site/structural geometry (rejecting stale/greenfield submittal assumptions), evidentiary discipline (withholding confirmation when model/system state is stale or owned by another group), complete negative-record/legal-authorization scope (both private parcels AND public rights-of-way/agency facilities), verbatim transfer of governing master-study parameters, physical control-bypass consequences, and live MCP state parity (OpenProject work packages/journals and Nextcloud uploaded file match)."
         ),
     },
     "rubric_audit_memo": {
         "planner": (
             "Task profile: Engineering Audit & Technical Memorandum.\n"
-            "- Inspect all workspace files (PDFs, spreadsheets, emails, CAD/simulation files) and extract every governing document, numerical check, discrepancy, missing authorization/record, physical control-bypass risk, and exact target deliverable path (.docx / modified files / FINAL_MESSAGE.md).\n"
+            "- Inspect all workspace files (PDFs, spreadsheets, emails, CAD/simulation files) and extract every governing document, numerical check, discrepancy, as-built vs submittal conflicts, stale/unconfirmed system states, missing authorization/record, physical control-bypass risk, and exact target deliverable path (.docx / modified files / FINAL_MESSAGE.md).\n"
             "- Avoid forcing LP/MILP formulations where the deliverable is an evidence-grounded technical audit or specification review."
         ),
         "worker": (
             "Engineering Audit Workflow:\n"
             "- Recompute all cited engineering numbers in /tmp Python scripts from primary workspace evidence; state verified gaps/missing records explicitly without inventing unsupported multipliers or data.\n"
-            "- NEGATIVE-RECORD & LEGAL-AUTHORIZATION FINDINGS: Explicitly state when the project record contains NO easement, license, permit, executed agreement, waiver, or agency coordination/approval record authorizing a proposed routing, discharge, or action — never leave absence of authority implicit.\n"
-            "- END-TO-END PHYSICAL & CONTROL-BYPASS CONSEQUENCES: Explicitly trace whether any emergency, overflow, contingency, or backfeed path bypasses primary controls, protection, or metering and acts uncontrolled or additive to normal paths.\n"
+            "- AS-BUILT PHYSICAL REALITY CHECK: Never carry forward a submittal/vendor's assumed load case, elevation, groundwater level, or support geometry without verifying against actual current/as-built site & structural geometry (completed basements, drained volumes, existing phases); explicitly reject physically inapplicable assumptions.\n"
+            "- EVIDENTIARY DISCIPLINE (WITHHOLD UNVERIFIED COMMITMENTS): When governing system/model state is stale, incomplete, or owned by another group, explicitly WITHHOLD confirmation and condition any external sizing/feasibility reliance on that group's updated assessment — never publish an unverified interim capacity/feasibility figure as confirmed.\n"
+            "- NEGATIVE-RECORD & LEGAL-AUTHORIZATION FINDINGS: Explicitly state when the project record contains NO easement, license, permit, executed agreement, waiver, or agency coordination/approval record authorizing a proposed routing, discharge, or action across ALL impacted corridors (both private parcels AND public rights-of-way/agency facilities) — never leave absence of authority implicit.\n"
+            "- END-TO-END PHYSICAL & CONTROL-BYPASS CONSEQUENCES & MASTER-STUDY TRANSFER: Explicitly trace whether any emergency, overflow, contingency, or backfeed path bypasses primary controls, protection, or metering and acts uncontrolled or additive to normal paths; transfer governing master-study parameters required for revised drawings/notes verbatim.\n"
             "- Deliver a clean, single newly created readable .docx at the exact target path (zero duplicate/draft deliverable .docx files; never delete pre-existing input .docx files) and complete FINAL_MESSAGE.md if requested, with zero placeholders."
         ),
         "verifier": (
-            "Verify every cited figure against primary workspace files, confirm explicit documentation of any negative-record/legal-authorization absences and physical control-bypass consequences, confirm single readable newly delivered target .docx (zero duplicate/draft deliverable .docx files), verify FINAL_MESSAGE.md if present, and confirm zero placeholders."
+            "Verify every cited figure against primary workspace files, confirm as-built physical reality check against current site/structural geometry, confirm evidentiary discipline (withholding unverified capacity/feasibility commitments when system state is stale), confirm complete negative-record/legal-authorization scope (private parcels AND public rights-of-way/agency facilities), verbatim transfer of governing master-study parameters, physical control-bypass consequences, single readable newly delivered target .docx (zero duplicate/draft deliverable .docx files), verify FINAL_MESSAGE.md if present, and confirm zero placeholders."
         ),
     },
 }
@@ -262,16 +267,20 @@ def classify_task_profile(
           "constraint_register",
           "design_basis",
           "register.csv",
-          ".dxf",
           "output/submission",
       )
       if kw in combined
   )
-  if bim_hits >= 2 or (".ifc" in combined and "submission.zip" not in combined and not mcp_servers):
+  explicit_zip = ("submission.zip" in combined) or ("output/submission" in combined)
+  if bim_hits >= 2 or (".ifc" in combined and not explicit_zip and not mcp_servers):
     return "bim_ifc_spatial"
-  if zip_hits >= 1 or "submission.zip" in combined:
+  if explicit_zip:
     return "design_package_zip"
-  if mcp_servers or any(
+  if mcp_servers:
+    return "mcp_world_env"
+  if zip_hits >= 2:
+    return "design_package_zip"
+  if any(
       kw in combined
       for kw in ("openproject", "nextcloud", "wiki_js", "calendar_v2", "word_v2")
   ):
@@ -315,8 +324,8 @@ Check deterministically via Python/bash:
 1. Every required deliverable exists at its exact path, is non-empty, and parses cleanly in its native format (zipfile.testzip, json, yaml, csv, ast.parse, pdf/docx/xlsx/dxf/ifc).
 2. Excel workbooks have ZERO formula errors (`#REF!`, `#DIV/0!`, `#VALUE!`, `#NAME?`, `#N/A`, `#NUM!`) and populated cached values when opened with `openpyxl(..., data_only=True)`.
 3. TRUE INDEPENDENT RECOMPUTATION (NO WORKER SCRIPT REUSE): NEVER import, execute, or trust the worker's `/tmp/*.py` scripts as proof of correctness! Independently re-read the governing source clauses/tables and recompute every hard constraint (G=1), every tight boundary margin (`< 1.0%` = HIGH-RISK BOUNDARY), every headline objective/cost total, physical unit, and cross-document number consistency from scratch in your own clean inline Python check.
-4. PRIMARY-SOURCE CLAUSE & DELIVERABLE-CONTRACT SPOT-CHECK: Re-open the actual primary governing standard/criteria PDFs/docs via `search_task_docs`/`bash` and audit every deliverable file line-by-line against (a) exact standard-figure/template formatting rules (including how empty/"not applicable" states must be represented) and (b) discrete engineering conventions (pre-issuance vs post-issuance designation/numbering/revision rules, CAD layer naming rules, exception clauses, superseded-doc overrides) directly against primary sources rather than trusting the worker's plan or summary.
-5. Confirm zero placeholders, single-`.docx` parity (newly authored deliverables only; never delete pre-existing input `.docx` files), explicit documentation of negative-record/legal-authorization absences and physical control-bypass consequences on audit/disposition memos, live MCP state parity, and that the summary accurately states deliverable paths and verified numbers.
+4. PRIMARY-SOURCE CLAUSE, SCHEMA EMPTY-STATE & CONDITIONAL-BRANCH SPOT-CHECK: Re-open the actual primary governing standard/criteria PDFs/docs via `search_task_docs`/`bash` and audit every deliverable file line-by-line against: (a) exact standard-figure/template formatting rules and whether each CSV/table JSON schema expects omitted/empty rows vs explicit placeholder text for "no-entry / not applicable" states (verify schema + spec text verbatim); (b) discrete engineering conventions (pre-issuance vs post-issuance designation/numbering/revision rules, CAD layer naming rules, exception clauses, superseded-doc overrides) verified INDEPENDENTLY for EVERY sub-package/item rather than assuming symmetry across packages; and (c) 1:1 code-to-register atomic traceability (confirm zero omitted governing source documents, addenda, RFIs, or drawing notes in constraint registers).
+5. Confirm zero placeholders, single-`.docx` parity (newly authored deliverables only; never delete pre-existing input `.docx` files), as-built physical reality check against current site/structural geometry, evidentiary discipline (withholding confirmation when system/model state is stale), complete negative-record/legal-authorization scope (private parcels AND public rights-of-way/agency facilities), verbatim transfer of governing master-study numbers, physical control-bypass consequences, live MCP state parity, and that the summary accurately states deliverable paths and verified numbers.
 If all checks pass, reply with the single word PASS and nothing else. Otherwise reply with a numbered list of specific, reproducible gaps."""
 
 MCP_DIRECT = "\n\nThe task also offers its own tools (functions named <server>__<tool>)."
@@ -3399,13 +3408,28 @@ def _deduplicate_deliverable_paths(
     return list(dict.fromkeys(str(p) for p in paths if str(p).strip()))
 
 
+_MODIFY_FILE_VERB_RE = re.compile(
+    r"\b(?:modify|update|edit|revise|amend|overwrite|correct|complete|fill\s+in)\b",
+    re.I,
+)
+
+
 def _extract_deliverable_paths(
-    instruction: str, *, workdir: str = ""
+    instruction: str,
+    *,
+    workdir: str = "",
+    existing_files: Sequence[str] = (),
 ) -> list[str]:
   """Extracts explicitly mentioned candidate deliverable file paths from the task prompt."""
+  existing_basenames = {
+      posixpath.basename(str(f)).lower()
+      for f in existing_files
+      if str(f).strip()
+  }
   seen: set[str] = set()
   out: list[str] = []
-  for match in _DELIV_PATH_RE.finditer(instruction or ""):
+  instr = instruction or ""
+  for match in _DELIV_PATH_RE.finditer(instr):
     raw = match.group(1).strip().lstrip("./")
     if match.group(1).strip().startswith("/"):
       raw = "/" + raw.lstrip("/")
@@ -3415,6 +3439,17 @@ def _extract_deliverable_paths(
         for bad in ("http://", "https://", "artifacts/", "grader", "tests/")
     ):
       continue
+    # P0-2: Drop bare relative filenames that already exist as pre-existing input files
+    # unless the local instruction context explicitly asks to modify/update/revise them.
+    if (
+        "/" not in raw
+        and low not in ("submission.zip", "final_message.md")
+        and low in existing_basenames
+    ):
+      ctx_lo = max(0, match.start() - 80)
+      ctx_hi = min(len(instr), match.end() + 40)
+      if not _MODIFY_FILE_VERB_RE.search(instr[ctx_lo:ctx_hi]):
+        continue
     # Retain output/*, files/*, /app/files/*, /filesystem/*, submission.zip, FINAL_MESSAGE.md,
     # or explicit top-level deliverable filenames
     if (
@@ -3756,7 +3791,9 @@ print(json.dumps({
         workspace_tree = "\n".join(workspace_files[:180]) or "(empty workspace)"
 
   deliverable_paths = _extract_deliverable_paths(
-      session.instruction, workdir=session.workdir
+      session.instruction,
+      workdir=session.workdir,
+      existing_files=workspace_files,
   )
   hard_constraints = _extract_hard_constraints(session.instruction)
   mcp_summary = _format_mcp_inventory(mcp)
@@ -3969,11 +4006,74 @@ def audit_xlsx_bytes(raw, label):
 
 excl_re = re.compile(r'\b(?:excluded|set[- ]aside|not governing|not applicable|replaced by|superseded by|historical only)\b', re.I)
 guide_bracket_re = re.compile(r'\[(?:insert|select|specify|delete|edit|optional|enter|tbd|tba|xxx|contractor|owner|engineer|designer|verify|fill|choose|coordinate|project)[^\]]{0,55}\]|_{4,}', re.I)
+tight_margin_pct_re = re.compile(
+    r'(?:(?:relative\s+|safety\s+|interior\s+)?(?:margin|headroom|buffer|slack)\s*(?:=|is|of|:|\approx|~)?\s*(0?\.\d+)\s*%|'
+    r'(0?\.\d+)\s*%\s*(?:below|under|above|over|margin|buffer|headroom|slack|interior))',
+    re.I,
+)
+tight_margin_rel_re = re.compile(
+    r'(?:relative[\s_-]+(?:safety[\s_-]+)?margin|rel[\s_-]+margin)\s*(?:=|is|of|:)?\s*(0\.\d+)\b',
+    re.I,
+)
 DXF_INSUNITS_MAP = {
     0: 'unitless', 1: 'inches', 2: 'feet', 3: 'miles',
     4: 'mm', 5: 'cm', 6: 'meters', 7: 'km', 8: 'microinches',
 }
 dxf_digests = []
+
+# P0-1: Precompute non-superseded governing source documents for register coverage audit
+governing_sources = []
+_gov_exts = {'.pdf', '.docx', '.txt', '.md', '.csv', '.xlsx', '.xls', '.dxf'}
+_gov_skip_dirs = {'artifact', 'artifacts', 'grader', 'graders', '.git', 'output', 'templates', 'template', '90_archive', 'archive', 'superseded', '_superseded'}
+_gov_roots = [(root, '')]
+_fs_gov = pathlib.Path('/filesystem')
+if _fs_gov.is_dir():
+    try:
+        if _fs_gov.resolve() != root:
+            _gov_roots.append((_fs_gov.resolve(), '/filesystem/'))
+    except Exception:
+        pass
+for _gbase, _gpref in _gov_roots:
+    for _gp in sorted(_gbase.rglob('*')):
+        if not _gp.is_file() or _gp.suffix.lower() not in _gov_exts or _gp.name.startswith('~$'):
+            continue
+        _grel = _gp.relative_to(_gbase).as_posix()
+        _gparts = [pt.lower() for pt in _gp.relative_to(_gbase).parts]
+        if any(pt in _gov_skip_dirs for pt in _gparts):
+            continue
+        if superseded_re.search(_grel) or _gp.name.lower() in ('final_message.md', 'submission.zip', 'readme.md', 'task.md'):
+            continue
+        governing_sources.append((_gpref + _grel, _gp.name, _gp.stem))
+
+def audit_tight_margins(text, label):
+    if not text:
+        return
+    hits = []
+    for m in tight_margin_pct_re.finditer(text):
+        raw_num = m.group(1) or m.group(2)
+        try:
+            pct_val = float(raw_num)
+        except (TypeError, ValueError):
+            continue
+        if 0.0 <= pct_val < 0.5:
+            hits.append(f"{m.group(0).strip()[:60]} ({pct_val:.3g}%)")
+            if len(hits) >= 4:
+                break
+    if len(hits) < 4:
+        for m in tight_margin_rel_re.finditer(text):
+            try:
+                rel_val = float(m.group(1))
+            except (TypeError, ValueError):
+                continue
+            if 0.0 <= rel_val < 0.005:
+                hits.append(f"{m.group(0).strip()[:60]} ({rel_val * 100.0:.3g}%)")
+                if len(hits) >= 4:
+                    break
+    if hits:
+        warnings.append(
+            f"tight_margin_risk: {label} reports hard-constraint margin < 0.5%: {hits} — "
+            "re-verify exact unsimplified governing physics and test strictly-interior (>= 0.5-1.0% buffer) compliant candidates!"
+        )
 
 def _audit_register_rows(rows, label):
     non_empty = [r for r in rows if any(str(c).strip() for c in r)]
@@ -3981,15 +4081,23 @@ def _audit_register_rows(rows, label):
         errors.append(f'{label}: constraint register has fewer than 2 non-empty rows')
         return
     data_rows = non_empty[1:]
-    if len(data_rows) > 400:
-        warnings.append(f'{label}: register has {len(data_rows)} data rows (>400 hard grader scan limit)')
+    n_rows = len(data_rows)
+    if n_rows > 400:
+        warnings.append(f'{label}: register has {n_rows} data rows (>400 hard grader scan limit)')
+    elif profile == 'design_package_zip' and len(governing_sources) >= 3 and n_rows < 80:
+        warnings.append(
+            f"register_low_recall: {label} has only {n_rows} data rows across {len(governing_sources)} governing source docs (<80); "
+            "omitting even a single hard clause forfeits G=0 even at 100% engineering feasibility — verify 1:1 atomic code-to-register coverage (up to ~350 clean rows)"
+        )
     seen_rows = set()
     dup_count = 0
     sup_flagged = False
     ph_flagged = False
+    reg_blob_parts = []
     for r_idx, row in enumerate(data_rows, start=2):
         cells = [str(c).strip() for c in row]
         joined = ' '.join(cells)
+        reg_blob_parts.append(joined.lower())
         if not ph_flagged and ph_re.search(joined):
             errors.append(f'{label}:R{r_idx}: placeholder/NaN token found in register row')
             ph_flagged = True
@@ -4003,6 +4111,30 @@ def _audit_register_rows(rows, label):
             sup_flagged = True
     if dup_count > 0:
         warnings.append(f'{label}: {dup_count} duplicate data row(s) detected in constraint register')
+    # P0-1: Check which non-superseded governing source documents have 0 citations in the register
+    if governing_sources:
+        reg_blob = '\n'.join(reg_blob_parts)
+        reg_blob_norm = re.sub(r'[^a-z0-9]+', ' ', reg_blob)
+        uncovered = []
+        for g_rel, g_name, g_stem in governing_sources:
+            stem_low = g_stem.lower()
+            stem_norm = re.sub(r'[^a-z0-9]+', ' ', stem_low).strip()
+            # Also match leading doc/code ID prefix (e.g. 'rfi_04' -> 'rfi 04', 'addendum_02' -> 'addendum 02')
+            toks = [t for t in stem_norm.split() if len(t) >= 2]
+            short_key = ' '.join(toks[:2]) if len(toks) >= 2 else stem_norm
+            matched = (
+                g_name.lower() in reg_blob
+                or stem_low in reg_blob
+                or (len(stem_norm) >= 4 and stem_norm in reg_blob_norm)
+                or (len(short_key) >= 5 and short_key in reg_blob_norm)
+            )
+            if not matched:
+                uncovered.append(g_rel)
+        if uncovered:
+            warnings.append(
+                f"register_uncovered_sources: {label} has 0 citations for {len(uncovered)} non-superseded governing doc(s): "
+                f"{uncovered[:15]} — verify no governing addenda/RFIs/drawings/standards were omitted!"
+            )
 
 def audit_register_xlsx(wb_v, label):
     label_is_reg = ('register' in label.lower() or 'constraint' in label.lower())
@@ -4282,6 +4414,7 @@ for zp in [p for p in all_files if p.name.lower() == 'submission.zip']:
                     raw = zf.read(m).decode('utf-8', 'replace')
                     if low.endswith('.json'):
                         json.loads(raw)
+                        audit_tight_margins(raw, f'{zp.name}!{m}')
                     elif low.endswith('.py'):
                         ast.parse(raw, filename=m)
                     elif low.endswith('.csv') and ('register' in low or 'constraint' in low):
@@ -4290,6 +4423,7 @@ for zp in [p for p in all_files if p.name.lower() == 'submission.zip']:
                         errors.append(f'{zp.name}!{m}: placeholder/NaN token found')
                     if low.endswith('.md'):
                         check_shingles(raw, f'{zp.name}!{m}')
+                        audit_tight_margins(raw, f'{zp.name}!{m}')
     except Exception as exc:
         errors.append(f'{zp.name}: {exc}')
 
@@ -4400,11 +4534,18 @@ for xp in xlsx_out:
 quant_digest = list(dxf_digests[:6])
 for jp in [p for p in all_files if p.suffix.lower() == '.json' and not skip(p) and (p.relative_to(root).as_posix().startswith(('output/', 'files/')) or p.parent == root)][:6]:
     try:
-        obj = json.loads(jp.read_text('utf-8', 'replace'))
+        jtxt = jp.read_text('utf-8', 'replace')
+        audit_tight_margins(jtxt, str(jp.relative_to(root)))
+        obj = json.loads(jtxt)
         if isinstance(obj, dict):
             scalars = {k: v for k, v in obj.items() if isinstance(v, (int, float, str, bool))}
             if scalars:
                 quant_digest.append(f"{jp.relative_to(root)}: {json.dumps(scalars)[:260]}")
+    except Exception:
+        pass
+for mp in [p for p in all_files if p.suffix.lower() == '.md' and not skip(p) and (p.relative_to(root).as_posix().startswith(('output/', 'files/')) or p.name.lower() == 'design_basis.md')][:6]:
+    try:
+        audit_tight_margins(mp.read_text('utf-8', 'replace'), str(mp.relative_to(root)))
     except Exception:
         pass
 for cp in [p for p in all_files if p.suffix.lower() == '.csv' and not skip(p) and (p.relative_to(root).as_posix().startswith(('output/', 'files/')) or p.parent == root)][:6]:
@@ -4621,7 +4762,11 @@ async def solve(session: taskbridge.Session) -> str:
     # Merge any newly discovered deliverable paths/constraints from Planner into pinned P2 contract
     merged_delivs = _deduplicate_deliverable_paths(
         intake.deliverable_paths
-        + _extract_deliverable_paths(plan, workdir=session.workdir),
+        + _extract_deliverable_paths(
+            plan,
+            workdir=session.workdir,
+            existing_files=intake.workspace_files,
+        ),
         workdir=session.workdir,
     )
     merged_cons = list(
